@@ -1,0 +1,8 @@
+# sharp (imágenes) y tesseract.js (OCR) necesitan su script de instalación
+allowBuilds:
+  sharp: true
+  tesseract.js: true
+onlyBuiltDependencies:
+  - sharp
+  - tesseract.js
+saveExact: true

@@ -59,28 +59,93 @@ export async function listZonas(req, res) {
      FROM zonas z
      LEFT JOIN localidades l ON l.id = z.localidad_id
      LEFT JOIN provincias  p ON p.id = l.provincia_id
+     ${req.user?.rol === 'user' ? 'WHERE z.activo = 1' : ''}
      ORDER BY p.nombre ASC, l.nombre ASC, z.nombre ASC`
   )
   res.json(rows)
 }
 
+// La zona de trabajo ES la zona de cobertura que ve el cliente, así que
+// siempre tiene que decir en qué ciudad está.
+async function validarZona(body, actual = {}) {
+  const valor = (k) => (body[k] === undefined ? actual[k] : body[k])
+  const nombre = String(valor('nombre') || '').trim()
+  const localidadId = valor('localidad_id') ? Number(valor('localidad_id')) : null
+  if (!nombre) return { error: 'Nombre requerido' }
+  if (!localidadId) return { error: 'Elegí la ciudad de la zona: es la que ve el cliente como cobertura.' }
+  const [[loc]] = await pool.execute(`SELECT id FROM localidades WHERE id = ?`, [localidadId])
+  if (!loc) return { error: 'La ciudad elegida no existe' }
+  const descripcion = valor('descripcion') ? String(valor('descripcion')).trim() || null : null
+  const activo = body.activo === undefined ? (actual.activo ?? 1) : (body.activo ? 1 : 0)
+  return { nombre, descripcion, localidadId, activo }
+}
+
+const zonaRepetida = (e) => e?.code === 'ER_DUP_ENTRY'
+  ? 'Ya hay una zona con ese nombre en esa ciudad'
+  : null
+
 export async function createZona(req, res) {
-  const { nombre, descripcion, localidad_id } = req.body
-  if (!nombre?.trim()) return res.status(400).json({ error: 'Nombre requerido' })
-  const [r] = await pool.execute(
-    `INSERT INTO zonas (nombre, descripcion, localidad_id) VALUES (?, ?, ?)`,
-    [nombre.trim(), descripcion || null, localidad_id || null]
-  )
-  res.status(201).json({ id: r.insertId })
+  const z = await validarZona(req.body)
+  if (z.error) return res.status(400).json({ error: z.error })
+  try {
+    const [r] = await pool.execute(
+      `INSERT INTO zonas (nombre, descripcion, localidad_id, activo) VALUES (?, ?, ?, ?)`,
+      [z.nombre, z.descripcion, z.localidadId, z.activo]
+    )
+    res.status(201).json({ id: r.insertId })
+  } catch (e) {
+    if (zonaRepetida(e)) return res.status(409).json({ error: zonaRepetida(e) })
+    throw e
+  }
 }
 
 export async function updateZona(req, res) {
-  const { nombre, descripcion, localidad_id, activo } = req.body
-  await pool.execute(
-    `UPDATE zonas SET nombre=?, descripcion=?, localidad_id=?, activo=? WHERE id=?`,
-    [nombre, descripcion, localidad_id, activo ? 1 : 0, req.params.id]
+  const [[actual]] = await pool.execute(`SELECT * FROM zonas WHERE id = ?`, [req.params.id])
+  if (!actual) return res.status(404).json({ error: 'Zona no encontrada' })
+  const z = await validarZona(req.body, actual)
+  if (z.error) return res.status(400).json({ error: z.error })
+  try {
+    await pool.execute(
+      `UPDATE zonas SET nombre=?, descripcion=?, localidad_id=?, activo=? WHERE id=?`,
+      [z.nombre, z.descripcion, z.localidadId, z.activo, req.params.id]
+    )
+    res.json({ ok: true })
+  } catch (e) {
+    if (zonaRepetida(e)) return res.status(409).json({ error: zonaRepetida(e) })
+    throw e
+  }
+}
+
+// GET /api/catalogo/cobertura — lo que ve el cliente al cargar un lugar:
+// solo las zonas de trabajo ACTIVAS, agrupadas por ciudad. Son exactamente
+// las mismas zonas que el staff administra en Ajustes → Zonas.
+export async function listCobertura(req, res) {
+  const [rows] = await pool.execute(
+    `SELECT z.id, z.nombre, z.descripcion, z.localidad_id,
+            l.nombre AS localidad, p.nombre AS provincia
+     FROM zonas z
+     LEFT JOIN localidades l ON l.id = z.localidad_id
+     LEFT JOIN provincias  p ON p.id = l.provincia_id
+     WHERE z.activo = 1
+     ORDER BY (z.localidad_id IS NULL), p.nombre, l.nombre, z.nombre`
   )
-  res.json({ ok: true })
+  const ciudades = []
+  const porClave = new Map()
+  for (const z of rows) {
+    const clave = z.localidad_id ?? 'otras'
+    if (!porClave.has(clave)) {
+      const c = {
+        localidad_id: z.localidad_id ?? null,
+        nombre: z.localidad || 'Otras zonas',
+        provincia: z.provincia || null,
+        zonas: [],
+      }
+      porClave.set(clave, c)
+      ciudades.push(c)
+    }
+    porClave.get(clave).zonas.push({ id: z.id, nombre: z.nombre, descripcion: z.descripcion })
+  }
+  res.json({ ciudades })
 }
 
 export async function deleteZona(req, res) {

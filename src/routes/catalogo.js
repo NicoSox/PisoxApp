@@ -4,7 +4,7 @@ import { requireAuth, requireRole } from '../middlewares/auth.js'
 import {
   listProvincias, createProvincia, updateProvincia,
   listLocalidades, createLocalidad,
-  listZonas, createZona, updateZona, deleteZona,
+  listZonas, listCobertura, createZona, updateZona, deleteZona,
   listTiposTrabajo, createTipoTrabajo, updateTipoTrabajo, deleteTipoTrabajo,
   createSubtipo, updateSubtipo, deleteSubtipo,
   getTecnicoZonas, setTecnicoZonas,
@@ -25,6 +25,7 @@ r.post  ('/localidades',         requireAuth, super_, createLocalidad)
 
 // Zonas
 r.get   ('/zonas',               requireAuth, listZonas)
+r.get   ('/cobertura',           requireAuth, listCobertura)
 r.post  ('/zonas',               requireAuth, admin, createZona)
 r.put   ('/zonas/:id',           requireAuth, admin, updateZona)
 r.delete('/zonas/:id',           requireAuth, super_, deleteZona)

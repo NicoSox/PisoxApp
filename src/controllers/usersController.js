@@ -25,6 +25,14 @@ function normalizeRole(role) {
   return ALLOWED_ROLES.includes(cleanRole) ? cleanRole : null
 }
 
+// ¿Quedaría el sistema sin ningún admin general activo?
+async function esUltimoSuperadmin(id) {
+  const [[row]] = await pool.execute(
+    `SELECT COUNT(*) AS cantidad FROM users WHERE rol = 'superadmin' AND activo = 1 AND id <> ?`, [id]
+  )
+  return Number(row.cantidad) === 0
+}
+
 function mapUser(row) {
   return {
     id: row.id,
@@ -81,6 +89,11 @@ export async function createUser(req, res) {
     [nombre, email, passwordHash, rol, activo]
   )
 
+  // Una cuenta de cliente necesita su ficha en "clientes" (lugares, trabajos)
+  if (rol === 'user') {
+    await pool.execute(`INSERT IGNORE INTO clientes (user_id) VALUES (?)`, [result.insertId])
+  }
+
   const [rows] = await pool.execute(
     `SELECT id, nombre, email, rol, activo, created_at, updated_at, last_login_at
      FROM users
@@ -109,6 +122,18 @@ export async function updateUser(req, res) {
 
   const current = currentRows[0]
 
+  // El admin general no se puede bajar el rol ni desactivar a sí mismo, y
+  // siempre tiene que quedar al menos uno activo (si no, nadie puede
+  // gestionar admins ni la firma y el sello de los certificados).
+  const pierdeSuperadmin = current.rol === 'superadmin' &&
+    ((rol && rol !== 'superadmin') || activo === 0)
+  if (pierdeSuperadmin && req.user.id === id) {
+    return res.status(400).json({ error: 'No podés quitarte el rol de admin general ni desactivarte a vos mismo' })
+  }
+  if (pierdeSuperadmin && await esUltimoSuperadmin(id)) {
+    return res.status(400).json({ error: 'Tiene que quedar al menos un admin general activo' })
+  }
+
   const [existingRows] = await pool.execute('SELECT id FROM users WHERE email = ? AND id <> ?', [email, id])
   if (existingRows.length) {
     return res.status(409).json({ error: 'Ese email ya está registrado por otro usuario' })
@@ -134,6 +159,10 @@ export async function updateUser(req, res) {
     ]
   )
 
+  if ((rol || current.rol) === 'user') {
+    await pool.execute(`INSERT IGNORE INTO clientes (user_id) VALUES (?)`, [id])
+  }
+
   const [rows] = await pool.execute(
     `SELECT id, nombre, email, rol, activo, created_at, updated_at, last_login_at
      FROM users
@@ -152,8 +181,11 @@ export async function deleteUser(req, res) {
     return res.status(400).json({ error: 'No podés eliminar tu propio usuario' })
   }
 
-  const [currentRows] = await pool.execute('SELECT id FROM users WHERE id = ?', [id])
+  const [currentRows] = await pool.execute('SELECT id, rol FROM users WHERE id = ?', [id])
   if (!currentRows.length) return res.status(404).json({ error: 'Usuario no encontrado' })
+  if (currentRows[0].rol === 'superadmin' && await esUltimoSuperadmin(id)) {
+    return res.status(400).json({ error: 'Tiene que quedar al menos un admin general activo' })
+  }
 
   await pool.execute('DELETE FROM users WHERE id = ?', [id])
   res.json({ ok: true })

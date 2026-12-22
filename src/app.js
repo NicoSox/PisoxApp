@@ -21,12 +21,16 @@ import inventarioMLRouter  from './routes/inventarioML.js'
 import clientesRouter      from './routes/clientes.js'
 import visitasRouter       from './routes/visitas.js'
 import relevamientosRouter from './routes/relevamientos.js'
-import entidadesRouter     from './routes/entidades-routes.js'
 import trabajosRouter      from './routes/trabajos.js'
 import turnosRouter        from './routes/turnos.js'
 import configuracionRouter from './routes/configuracion.js'
 import chatRouter          from './routes/chat.js'
 import ausenciasRouter     from './routes/ausencias.js'
+import entidadesRouter     from './routes/entidades-routes.js'
+import habitacionesRouter  from './routes/habitaciones.js'
+import lugaresRouter       from './routes/lugares.js'
+import planosRouter        from './routes/planos.js'
+import firmaSelloRouter    from './routes/firmaSello.js'
 
 import { errorHandler }    from './middlewares/errorHandler.js'
 import { rejectLargeUploads, securityHeaders, simpleRateLimit } from './middlewares/security.js'
@@ -61,8 +65,9 @@ app.use(cors({
 if (DEBUG) app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'))
 app.use(securityHeaders)
 app.use(simpleRateLimit)
-app.use(express.json())
-app.use(express.urlencoded({ extended: true }))
+// 3 MB: la firma y el sello de los certificados viajan como imagen en el JSON
+app.use(express.json({ limit: '3mb' }))
+app.use(express.urlencoded({ extended: true, limit: '3mb' }))
 
 // Servir imágenes guardadas
 app.use(`/${UPLOAD_DIR}`, express.static(path.resolve(UPLOAD_DIR)))
@@ -87,12 +92,19 @@ app.use('/api/ml-inventario', inventarioMLRouter)
 app.use('/api/clientes',      clientesRouter)
 app.use('/api/visitas',       requireAuth, visitasRouter)
 app.use('/api/relevamientos', requireAuth, relevamientosRouter)
-app.use('/api/entidades',     entidadesRouter) // auth dentro de cada ruta, igual que catalogo
 app.use('/api/trabajos',      requireAuth, trabajosRouter)
 app.use('/api/turnos',        requireAuth, turnosRouter)
 app.use('/api/configuracion', configuracionRouter)
 app.use('/api/chat',          chatRouter) // requireAuth ya aplicado dentro de cada ruta
 app.use('/api/ausencias',     ausenciasRouter) // requireAuth ya aplicado dentro de cada ruta
+
+// ── Lugares del cliente: habitaciones, equipos, planos, garantías ───────────
+// (entidades existía pero no estaba montado: la app del cliente recibía 404)
+app.use('/api/entidades',     entidadesRouter)
+app.use('/api/habitaciones',  habitacionesRouter)
+app.use('/api/lugares',       lugaresRouter)
+app.use('/api/planos',        planosRouter)
+app.use('/api/firma-sello',   firmaSelloRouter)
 
 app.get('/api/health', (_req, res) =>
   res.json({ status: 'ok', ts: new Date().toISOString() })

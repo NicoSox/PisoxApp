@@ -2,6 +2,9 @@
 import pool from '../utils/db.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
 import { asignarTecnico } from './visitasController.js'
+import { prepararTrabajo, sumarMeses, hoyLocal, soloFecha, esStaff } from '../utils/garantia.js'
+import { leerFirmaSello } from './firmaSelloController.js'
+import crypto from 'crypto'
 
 const API_URL   = process.env.API_URL || ''
 const UPLOAD_DIR = process.env.UPLOAD_DIR || 'uploads'
@@ -43,31 +46,34 @@ export async function getMisTrabajos(req, res) {
   )
   if (!cli) return res.json([])
 
-  const { propiedad_id } = req.query
+  const { propiedad_id, habitacion_id, tipo_trabajo_id, entidad_id } = req.query
   let sql = `SELECT tc.*,
-             p.nombre as propiedad_nombre, p.direccion,
+             p.nombre as propiedad_nombre, p.direccion, p.tipo as propiedad_tipo,
              tt.nombre as tipo_trabajo, tt.icono,
              st.nombre as subtipo_trabajo,
+             h.nombre as habitacion_nombre, e.nombre as entidad_nombre,
              u.nombre as tecnico_nombre
              FROM trabajos_cliente tc
              JOIN propiedades p ON p.id = tc.propiedad_id
              LEFT JOIN tipos_trabajo tt ON tt.id = tc.tipo_trabajo_id
              LEFT JOIN subtipos_trabajo st ON st.id = tc.subtipo_trabajo_id
+             LEFT JOIN habitaciones h ON h.id = tc.habitacion_id
+             LEFT JOIN entidades e ON e.id = tc.entidad_id
              LEFT JOIN users u ON u.id = tc.tecnico_id
              WHERE tc.cliente_id = ?`
   const params = [cli.id]
 
-  if (propiedad_id) { sql += ' AND tc.propiedad_id = ?'; params.push(propiedad_id) }
-  sql += ' ORDER BY tc.fecha_fin DESC, tc.created_at DESC'
+  if (propiedad_id)    { sql += ' AND tc.propiedad_id = ?';    params.push(propiedad_id) }
+  if (habitacion_id)   { sql += ' AND tc.habitacion_id = ?';   params.push(habitacion_id) }
+  if (tipo_trabajo_id) { sql += ' AND tc.tipo_trabajo_id = ?'; params.push(tipo_trabajo_id) }
+  if (entidad_id)      { sql += ' AND tc.entidad_id = ?';      params.push(entidad_id) }
+  sql += ' ORDER BY COALESCE(tc.fecha_fin, DATE(tc.created_at)) DESC, tc.created_at DESC'
 
   const [rows] = await pool.execute(sql, params)
 
-  // Calcular si está en garantía
-  const now = new Date()
-  rows.forEach(r => {
-    r.fotos_adicionales = r.fotos_adicionales ? JSON.parse(r.fotos_adicionales) : []
-    r.en_garantia = r.garantia_hasta ? new Date(r.garantia_hasta) >= now : false
-  })
+  // Garantía calculada en el servidor (vigente / por vencer / vencida),
+  // con fechas locales. Antes JSON.parse rompía si mysql ya traía el array.
+  rows.forEach(prepararTrabajo)
 
   res.json(rows)
 }
@@ -81,7 +87,8 @@ export async function getTrabajo(req, res) {
             u.nombre as tecnico_nombre,
             cu.nombre as cliente_nombre, c.user_id as cliente_user_id,
             pr.numero as presupuesto_numero, pr.total as presupuesto_total,
-            pr.notas as presupuesto_notas
+            pr.notas as presupuesto_notas,
+            h.nombre as habitacion_nombre, e.nombre as entidad_nombre, e.foto_perfil_url as entidad_foto
      FROM trabajos_cliente tc
      JOIN propiedades p ON p.id = tc.propiedad_id
      LEFT JOIN tipos_trabajo tt ON tt.id = tc.tipo_trabajo_id
@@ -90,6 +97,8 @@ export async function getTrabajo(req, res) {
      JOIN clientes c ON c.id = tc.cliente_id
      JOIN users cu ON cu.id = c.user_id
      LEFT JOIN presupuestos pr ON pr.id = tc.presupuesto_id
+     LEFT JOIN habitaciones h ON h.id = tc.habitacion_id
+     LEFT JOIN entidades e ON e.id = tc.entidad_id
      WHERE tc.id = ?`,
     [req.params.id]
   )
@@ -99,8 +108,16 @@ export async function getTrabajo(req, res) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
 
-  tc.fotos_adicionales = tc.fotos_adicionales ? JSON.parse(tc.fotos_adicionales) : []
-  tc.en_garantia = tc.garantia_hasta ? new Date(tc.garantia_hasta) >= new Date() : false
+  prepararTrabajo(tc)
+
+  // Planos entregados con este trabajo (instalación eléctrica, plano pedido)
+  const [planos] = await pool.execute(
+    `SELECT id, titulo, tipo, archivo_url, es_pdf, created_at FROM planos
+     WHERE trabajo_id = ? AND activo = 1 ORDER BY created_at DESC`,
+    [tc.id]
+  ).catch(() => [[]])
+  tc.planos = planos
+  tc.tiene_certificado = tc.estado === 'completado' && Number(tc.garantia_meses) > 0 && !!tc.garantia_hasta
 
   res.json(tc)
 }
@@ -190,7 +207,12 @@ export async function updateTrabajo(req, res) {
   let garantiaHasta = tc.garantia_hasta
   let garantiaMeses = tc.garantia_meses
 
-  if (estado === 'completado' && fecha_fin) {
+  // Al completarse: si no mandan la fecha de fin, es hoy (antes, sin
+  // fecha_fin el trabajo quedaba sin garantía). La cuenta es con fechas
+  // locales: new Date('YYYY-MM-DD') se corría un día en Argentina.
+  let fechaFinFinal = fecha_fin || tc.fecha_fin
+  if (estado === 'completado' && tc.estado !== 'completado') {
+    fechaFinFinal = soloFecha(fecha_fin) || hoyLocal()
     if (subtipo_trabajo_id || tc.subtipo_trabajo_id) {
       const [[sub]] = await pool.execute(
         `SELECT garantia_meses FROM subtipos_trabajo WHERE id = ?`,
@@ -198,11 +220,7 @@ export async function updateTrabajo(req, res) {
       )
       garantiaMeses = sub?.garantia_meses || 0
     }
-    if (garantiaMeses > 0) {
-      const fin = new Date(fecha_fin)
-      fin.setMonth(fin.getMonth() + garantiaMeses)
-      garantiaHasta = fin.toISOString().slice(0, 10)
-    }
+    garantiaHasta = garantiaMeses > 0 ? sumarMeses(fechaFinFinal, garantiaMeses) : null
   }
 
   await pool.execute(
@@ -224,7 +242,7 @@ export async function updateTrabajo(req, res) {
       fotoPortadaFinal,
       fotos_adicionales ? JSON.stringify(fotos_adicionales) : tc.fotos_adicionales,
       fecha_inicio || tc.fecha_inicio,
-      fecha_fin || tc.fecha_fin,
+      fechaFinFinal || null,
       garantiaMeses, garantiaHasta,
       req.params.id,
     ]
@@ -435,4 +453,76 @@ export async function habilitarReprogramacion(req, res) {
   )
 
   res.json({ ok: true })
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// CERTIFICADO DE GARANTÍA — los datos para que la app arme el PDF firmado y
+// sellado. Solo trabajos completados con garantía. El código se genera una
+// vez y queda fijo (sirve para verificarlo si el cliente lo presenta).
+// GET /api/trabajos/:id/certificado
+// ══════════════════════════════════════════════════════════════════════════
+export async function getCertificado(req, res) {
+  const [[tc]] = await pool.execute(
+    `SELECT tc.*, c.user_id AS cliente_user_id, cu.nombre AS cliente_nombre, cu.email AS cliente_email,
+            c.documento AS cliente_documento,
+            p.nombre AS propiedad_nombre, p.direccion, p.tipo AS propiedad_tipo,
+            l.nombre AS localidad,
+            tt.nombre AS tipo_trabajo, st.nombre AS subtipo_trabajo,
+            h.nombre AS habitacion_nombre, e.nombre AS entidad_nombre, e.datos_tecnicos,
+            u.nombre AS tecnico_nombre
+     FROM trabajos_cliente tc
+     JOIN clientes c ON c.id = tc.cliente_id
+     JOIN users cu ON cu.id = c.user_id
+     JOIN propiedades p ON p.id = tc.propiedad_id
+     LEFT JOIN localidades l ON l.id = p.localidad_id
+     LEFT JOIN tipos_trabajo tt ON tt.id = tc.tipo_trabajo_id
+     LEFT JOIN subtipos_trabajo st ON st.id = tc.subtipo_trabajo_id
+     LEFT JOIN habitaciones h ON h.id = tc.habitacion_id
+     LEFT JOIN entidades e ON e.id = tc.entidad_id
+     LEFT JOIN users u ON u.id = tc.tecnico_id
+     WHERE tc.id = ?`,
+    [req.params.id]
+  )
+  if (!tc) return res.status(404).json({ error: 'No encontrado' })
+  if (!esStaff(req.user) && tc.cliente_user_id !== req.user.id) {
+    return res.status(403).json({ error: 'Sin permisos' })
+  }
+  if (tc.estado !== 'completado' || !(Number(tc.garantia_meses) > 0) || !tc.garantia_hasta) {
+    return res.status(400).json({ error: 'Este trabajo no tiene garantía para certificar' })
+  }
+
+  let codigo = tc.certificado_codigo
+  if (!codigo) {
+    const anio = String(soloFecha(tc.fecha_fin) || hoyLocal()).slice(0, 4)
+    codigo = `PSX-${anio}-${String(tc.id).padStart(5, '0')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+    await pool.execute(
+      `UPDATE trabajos_cliente SET certificado_codigo = ? WHERE id = ? AND certificado_codigo IS NULL`,
+      [codigo, tc.id]
+    )
+    const [[again]] = await pool.execute(`SELECT certificado_codigo FROM trabajos_cliente WHERE id = ?`, [tc.id])
+    codigo = again?.certificado_codigo || codigo
+  }
+
+  prepararTrabajo(tc)
+  const firmaSello = await leerFirmaSello()
+
+  res.json({
+    codigo,
+    emitido: hoyLocal(),
+    trabajo: {
+      id: tc.id, titulo: tc.titulo, descripcion: tc.descripcion,
+      tipo_trabajo: tc.tipo_trabajo, subtipo_trabajo: tc.subtipo_trabajo,
+      fecha_inicio: tc.fecha_inicio, fecha_fin: tc.fecha_fin,
+      garantia_meses: tc.garantia_meses, garantia_hasta: tc.garantia_hasta,
+      garantia_estado: tc.garantia_estado, dias_restantes: tc.dias_restantes,
+      tecnico_nombre: tc.tecnico_nombre,
+    },
+    cliente: { nombre: tc.cliente_nombre, documento: tc.cliente_documento || null },
+    lugar: {
+      nombre: tc.propiedad_nombre, direccion: tc.direccion, tipo: tc.propiedad_tipo,
+      localidad: tc.localidad, habitacion: tc.habitacion_nombre, equipo: tc.entidad_nombre,
+    },
+    firma: firmaSello.firma ? { imagen: firmaSello.firma.imagen, aclaracion: firmaSello.firma.aclaracion, cargo: firmaSello.firma.cargo } : null,
+    sello: firmaSello.sello ? { imagen: firmaSello.sello.imagen } : null,
+  })
 }

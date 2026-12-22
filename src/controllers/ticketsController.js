@@ -82,6 +82,44 @@ export async function listTickets(req, res) {
   res.json(tickets)
 }
 
+// ── Fecha del ticket vs. fecha de subida ──────────────────────────────────────
+// created_at = fecha del ticket (la del mail/pantalla de ML); fecha_subida = cuándo
+// lo cargamos. Si no coinciden, motivo_fecha es obligatorio (lo subimos tarde,
+// el cliente lo mandó atrasado, etc.). Las fechas se comparan en hora argentina.
+const TZ_AR = 'America/Argentina/Buenos_Aires'
+const hoyArgentina = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ_AR })
+
+function fechaValida(iso) {
+  if (typeof iso !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false
+  const [a, m, d] = iso.split('-').map(Number)
+  const f = new Date(Date.UTC(a, m - 1, d))
+  return f.getUTCFullYear() === a && f.getUTCMonth() === m - 1 && f.getUTCDate() === d
+}
+
+// Valida fecha_ticket / hora_ticket / motivo_fecha. Devuelve { error } o los valores a guardar.
+// Sin fecha_ticket (versiones viejas de la app) se comporta como antes: creado = subido = ahora.
+function resolverFechas({ fecha_ticket, hora_ticket, motivo_fecha }) {
+  if (fecha_ticket == null || fecha_ticket === '') return { creadoUtc: null, motivo: null }
+
+  const fecha = String(fecha_ticket).trim()
+  if (!fechaValida(fecha)) return { error: 'La fecha del ticket no es válida' }
+  const hoy = hoyArgentina()
+  if (fecha > hoy) return { error: 'La fecha del ticket no puede ser posterior a hoy' }
+  if (fecha === hoy) return { creadoUtc: null, motivo: null }
+
+  const motivo = typeof motivo_fecha === 'string' ? motivo_fecha.trim() : ''
+  if (motivo.length < 3) {
+    return { error: 'La fecha del ticket no coincide con la de hoy: indicá qué pasó' }
+  }
+  if (motivo.length > 255) return { error: 'El motivo de la fecha es demasiado largo (máx. 255 caracteres)' }
+
+  const hora = typeof hora_ticket === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(hora_ticket.trim())
+    ? hora_ticket.trim() : '00:00'
+  // Hora argentina (UTC-3, sin horario de verano) → UTC; MySQL la pasa a su propio reloj.
+  const creadoUtc = new Date(`${fecha}T${hora}:00-03:00`).toISOString().slice(0, 19).replace('T', ' ')
+  return { creadoUtc, motivo }
+}
+
 // ── POST /api/tickets ─────────────────────────────────────────────────────────
 export async function createTicket(req, res) {
   const {
@@ -93,11 +131,19 @@ export async function createTicket(req, res) {
   if (!codigo?.trim()) return res.status(400).json({ error: 'El código es obligatorio' })
   if (!titulo?.trim()) return res.status(400).json({ error: 'El título es obligatorio' })
 
+  const fechas = resolverFechas(req.body)
+  if (fechas.error) return res.status(400).json({ error: fechas.error })
+
+  // created_at: si el ticket es de otro día, esa fecha llevada al reloj de MySQL
+  // (UTC + la diferencia entre NOW() y UTC_TIMESTAMP()); si es de hoy, NOW().
   const [result] = await pool.execute(
     `INSERT INTO tickets
        (codigo, titulo, sitio, rubro, sub_rubro, descripcion,
-        prioridad, estado, asignado_a, notas, imagen_path, texto_ocr_raw, ocr_confianza)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        prioridad, estado, asignado_a, notas, imagen_path, texto_ocr_raw, ocr_confianza,
+        created_at, fecha_subida, motivo_fecha)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        COALESCE(DATE_ADD(?, INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND), NOW()),
+        NOW(), ?)`,
     [
       codigo.trim(), titulo.trim(),
       sitio || null, rubro || null, sub_rubro || null, descripcion || null,
@@ -105,6 +151,7 @@ export async function createTicket(req, res) {
       asignado_a || null, notas || null,
       imagen_path || null, texto_ocr_raw || null,
       ocr_confianza != null ? parseInt(ocr_confianza, 10) : null,
+      fechas.creadoUtc, fechas.motivo,
     ]
   )
 

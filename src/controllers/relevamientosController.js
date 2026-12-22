@@ -28,6 +28,18 @@ function normalizeFotosParaGuardar(fotos_drive) {
 
 // POST /api/relevamientos/upload-foto — sube una foto y devuelve su URL pública
 // (a diferencia del OCR, esta imagen se conserva: queda en uploads/ y servida por express.static)
+// La habitación del relevamiento: la del equipo, la elegida por el técnico o la
+// que pidió el cliente al sacar el turno (en ese orden)
+async function habitacionDelRelevamiento(visitaId, entidadId, habitacionId) {
+  if (entidadId) {
+    const [[e]] = await pool.execute(`SELECT habitacion_id FROM entidades WHERE id = ?`, [entidadId])
+    if (e?.habitacion_id) return e.habitacion_id
+  }
+  if (habitacionId) return Number(habitacionId) || null
+  const [[v]] = await pool.execute(`SELECT habitacion_id FROM visitas_tecnicas WHERE id = ?`, [visitaId])
+  return v?.habitacion_id || null
+}
+
 export async function uploadFotoRelevamiento(req, res) {
   if (!req.file) return res.status(400).json({ error: 'No se recibió ninguna imagen' })
   const url = `${API_URL}/${UPLOAD_DIR}/${req.file.filename}`
@@ -70,14 +82,17 @@ export async function getRelevamiento(req, res) {
             st.garantia_meses,
             p.nombre as propiedad_nombre, p.direccion,
             cu.nombre as cliente_nombre,
-            e.nombre as entidad_nombre, e.habitacion as entidad_habitacion,
-            e.foto_perfil_url as entidad_foto
+            e.nombre as entidad_nombre, COALESCE(hr.nombre, e.habitacion) as entidad_habitacion,
+            e.foto_perfil_url as entidad_foto,
+            hr.nombre as habitacion_nombre, v.habitacion_id as visita_habitacion_id,
+            v.tipo_trabajo_id as visita_tipo_trabajo_id, v.motivo as visita_motivo
      FROM relevamientos r
      JOIN visitas_tecnicas v ON v.id = r.visita_id
      JOIN users u ON u.id = r.tecnico_id
      LEFT JOIN tipos_trabajo tt ON tt.id = r.tipo_trabajo_id
      LEFT JOIN subtipos_trabajo st ON st.id = r.subtipo_trabajo_id
      LEFT JOIN entidades e ON e.id = r.entidad_id
+     LEFT JOIN habitaciones hr ON hr.id = COALESCE(r.habitacion_id, e.habitacion_id)
      JOIN propiedades p ON p.id = v.propiedad_id
      JOIN clientes c ON c.id = v.cliente_id
      JOIN users cu ON cu.id = c.user_id
@@ -91,23 +106,27 @@ export async function getRelevamiento(req, res) {
 
 export async function createRelevamiento(req, res) {
   const {
-    visita_id, entidad_id, tipo_trabajo_id, subtipo_trabajo_id,
+    visita_id, entidad_id, habitacion_id, tipo_trabajo_id, subtipo_trabajo_id,
     descripcion, herramientas, horas_estimadas,
     materiales_notas, fotos_drive, notas_adicionales,
   } = req.body
 
-  if (!visita_id || !entidad_id || !descripcion) {
-    return res.status(400).json({ error: 'visita_id, entidad_id y descripcion son requeridos' })
+  // El equipo (entidad) es opcional: un trabajo de pintura puede ser sobre
+  // la habitación entera. La habitación sale del equipo, de lo que eligió el
+  // técnico o de lo que pidió el cliente en la visita.
+  if (!visita_id || !descripcion) {
+    return res.status(400).json({ error: 'visita_id y descripcion son requeridos' })
   }
+  const habitacionId = await habitacionDelRelevamiento(visita_id, entidad_id, habitacion_id)
 
   const [r] = await pool.execute(
     `INSERT INTO relevamientos
-     (visita_id, entidad_id, tecnico_id, tipo_trabajo_id, subtipo_trabajo_id,
+     (visita_id, entidad_id, habitacion_id, tecnico_id, tipo_trabajo_id, subtipo_trabajo_id,
       descripcion, herramientas, horas_estimadas,
       materiales_notas, fotos_drive, notas_adicionales)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      visita_id, entidad_id, req.user.id,
+      visita_id, entidad_id || null, habitacionId, req.user.id,
       tipo_trabajo_id || null, subtipo_trabajo_id || null,
       descripcion,
       herramientas || null,
@@ -131,7 +150,7 @@ export async function createRelevamiento(req, res) {
 
 export async function updateRelevamiento(req, res) {
   const {
-    tipo_trabajo_id, subtipo_trabajo_id,
+    tipo_trabajo_id, subtipo_trabajo_id, entidad_id, habitacion_id,
     descripcion, herramientas, horas_estimadas,
     materiales_notas, fotos_drive, notas_adicionales, estado,
   } = req.body
@@ -146,13 +165,20 @@ export async function updateRelevamiento(req, res) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
 
+  const entidadFinal = entidad_id === undefined ? rel.entidad_id : (entidad_id || null)
+  const habitacionFinal = (entidad_id !== undefined || habitacion_id !== undefined)
+    ? await habitacionDelRelevamiento(rel.visita_id, entidadFinal, habitacion_id)
+    : rel.habitacion_id
+
   await pool.execute(
     `UPDATE relevamientos SET
+     entidad_id=?, habitacion_id=?,
      tipo_trabajo_id=?, subtipo_trabajo_id=?,
      descripcion=?, herramientas=?, horas_estimadas=?,
      materiales_notas=?, fotos_drive=?, notas_adicionales=?, estado=?
      WHERE id=?`,
     [
+      entidadFinal, habitacionFinal,
       tipo_trabajo_id || rel.tipo_trabajo_id,
       subtipo_trabajo_id || rel.subtipo_trabajo_id,
       descripcion || rel.descripcion,
@@ -162,6 +188,10 @@ export async function updateRelevamiento(req, res) {
       fotos_drive ? normalizeFotosParaGuardar(fotos_drive) : rel.fotos_drive,
       notas_adicionales || rel.notas_adicionales,
       estado || rel.estado,
+      // ARREGLO (dic 2026): faltaba el id del WHERE — el UPDATE fallaba
+      // siempre ("Incorrect arguments") y nunca se podía guardar ni enviar
+      // un relevamiento, así que tampoco se armaba el trabajo del cliente.
+      rel.id,
     ]
   )
 
@@ -182,7 +212,7 @@ export async function updateRelevamiento(req, res) {
     // el presupuesto a mano como respaldo, en vez de cortar toda la petición.
     try {
       const [[ctx]] = await pool.execute(
-        `SELECT v.propiedad_id, v.cliente_id,
+        `SELECT v.propiedad_id, v.cliente_id, v.motivo,
                 p.nombre as propiedad_nombre, p.direccion,
                 c.telefono, cu.nombre as cliente_nombre
          FROM visitas_tecnicas v
@@ -228,16 +258,21 @@ export async function updateRelevamiento(req, res) {
       )
       const presupuestoId = presRes.insertId
 
+      // El trabajo lo arma el sistema (no el cliente ni el técnico), atado a
+      // la habitación y al equipo para que aparezca en su ficha con garantía
+      const tituloTrabajo = ctx.motivo === 'plano_electrico'
+        ? 'Plano eléctrico'
+        : (tipoTrabajoNombre || 'Trabajo a presupuestar')
       await pool.execute(
         `INSERT INTO trabajos_cliente
-          (propiedad_id, entidad_id, cliente_id, tipo_trabajo_id, subtipo_trabajo_id,
+          (propiedad_id, entidad_id, habitacion_id, cliente_id, tipo_trabajo_id, subtipo_trabajo_id,
            visita_id, relevamiento_id, presupuesto_id, titulo, descripcion, horas_estimadas, estado)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'presupuestando')`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'presupuestando')`,
         [
-          ctx.propiedad_id, rel.entidad_id, ctx.cliente_id,
+          ctx.propiedad_id, entidadFinal, habitacionFinal, ctx.cliente_id,
           tipoTrabajoId || null, subtipo_trabajo_id || rel.subtipo_trabajo_id || null,
           rel.visita_id, rel.id, presupuestoId,
-          tipoTrabajoNombre || 'Trabajo a presupuestar',
+          tituloTrabajo,
           descripcionFinal,
           horasFinal,
         ]

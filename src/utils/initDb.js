@@ -308,7 +308,7 @@ CREATE TABLE IF NOT EXISTS trabajos_cliente (
   garantia_hasta        DATE         DEFAULT NULL,  -- calculado: fecha_fin + garantia_meses
   respuesta_cliente     TEXT         DEFAULT NULL,  -- motivo opcional si el cliente rechaza el presupuesto
   motivo_reprogramacion TEXT         DEFAULT NULL,  -- motivo cuando técnico/admin pide reprogramar
-  estado                ENUM('presupuestado','aprobado','agendado','en_curso','completado','cancelado','reprogramar')
+  estado                ENUM('presupuestando','presupuestado','aprobado','agendado','en_curso','completado','cancelado','reprogramar')
                         NOT NULL DEFAULT 'presupuestado',
   created_at            DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at            DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -326,7 +326,7 @@ ALTER TABLE trabajos_cliente
   ADD COLUMN IF NOT EXISTS respuesta_cliente TEXT DEFAULT NULL,
   ADD COLUMN IF NOT EXISTS motivo_reprogramacion TEXT DEFAULT NULL;
 ALTER TABLE trabajos_cliente
-  MODIFY estado ENUM('presupuestado','aprobado','agendado','en_curso','completado','cancelado','reprogramar')
+  MODIFY estado ENUM('presupuestando','presupuestado','aprobado','agendado','en_curso','completado','cancelado','reprogramar')
   NOT NULL DEFAULT 'presupuestado';
 
 -- ── 13. Turnos agendados (trabajo confirmado con fecha y técnico) ─────────────

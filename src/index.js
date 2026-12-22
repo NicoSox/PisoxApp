@@ -43,6 +43,11 @@ export async function start() {
     console.log('[start] Llamando connectDB()...')
     await connectDB(pool)
 
+    // La base se pone al día sola (tablas/columnas nuevas). Nunca frena el arranque.
+    console.log('[start] Revisando la base (migraciones)...')
+    const { correrMigraciones } = await import('./utils/migraciones.js')
+    await correrMigraciones(pool)
+
     const PORT = process.env.PORT || 8000
     const API_URL = process.env.API_URL || `http://localhost:${PORT}`
     const UPLOAD_DIR = process.env.UPLOAD_DIR || 'uploads'

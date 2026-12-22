@@ -160,13 +160,15 @@ export async function listVisitas(req, res) {
   const { estado, tecnico_id, desde, hasta } = req.query
   let sql = `SELECT v.*, p.nombre as propiedad_nombre, p.direccion,
              u.nombre as cliente_nombre, t.nombre as tecnico_nombre,
-             z.nombre as zona_nombre
+             z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
              FROM visitas_tecnicas v
              JOIN propiedades p ON p.id = v.propiedad_id
              JOIN clientes c ON c.id = v.cliente_id
              JOIN users u ON u.id = c.user_id
              LEFT JOIN users t ON t.id = v.tecnico_asignado_id
              LEFT JOIN zonas z ON z.id = v.zona_id
+             LEFT JOIN habitaciones h ON h.id = v.habitacion_id
+             LEFT JOIN tipos_trabajo ttv ON ttv.id = v.tipo_trabajo_id
              WHERE 1=1`
   const params = []
 
@@ -192,11 +194,13 @@ export async function getMisVisitas(req, res) {
 
   const [rows] = await pool.execute(
     `SELECT v.*, p.nombre as propiedad_nombre, p.direccion,
-            t.nombre as tecnico_nombre, z.nombre as zona_nombre
+            t.nombre as tecnico_nombre, z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
      FROM visitas_tecnicas v
      JOIN propiedades p ON p.id = v.propiedad_id
      LEFT JOIN users t ON t.id = v.tecnico_asignado_id
      LEFT JOIN zonas z ON z.id = v.zona_id
+     LEFT JOIN habitaciones h ON h.id = v.habitacion_id
+             LEFT JOIN tipos_trabajo ttv ON ttv.id = v.tipo_trabajo_id
      WHERE v.cliente_id = ?
      ORDER BY v.fecha_solicitada DESC`,
     [cli.id]
@@ -208,13 +212,15 @@ export async function getVisita(req, res) {
   const [[visita]] = await pool.execute(
     `SELECT v.*, p.nombre as propiedad_nombre, p.direccion, p.zona_id,
             u.nombre as cliente_nombre, c.user_id as cliente_user_id, t.nombre as tecnico_nombre,
-            z.nombre as zona_nombre
+            z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
      FROM visitas_tecnicas v
      JOIN propiedades p ON p.id = v.propiedad_id
      JOIN clientes c ON c.id = v.cliente_id
      JOIN users u ON u.id = c.user_id
      LEFT JOIN users t ON t.id = v.tecnico_asignado_id
      LEFT JOIN zonas z ON z.id = v.zona_id
+     LEFT JOIN habitaciones h ON h.id = v.habitacion_id
+             LEFT JOIN tipos_trabajo ttv ON ttv.id = v.tipo_trabajo_id
      WHERE v.id = ?`,
     [req.params.id]
   )
@@ -226,7 +232,9 @@ export async function getVisita(req, res) {
 }
 
 export async function createVisita(req, res) {
-  const { propiedad_id, fecha_solicitada, franja, notas_cliente } = req.body
+  const { propiedad_id, fecha_solicitada, franja, notas_cliente, habitacion_id, tipo_trabajo_id } = req.body
+  // motivo: 'servicio' (un trabajo en una habitación) o 'plano_electrico'
+  const motivo = req.body.motivo === 'plano_electrico' ? 'plano_electrico' : 'servicio'
 
   if (!propiedad_id || !fecha_solicitada || !franja) {
     return res.status(400).json({ error: 'propiedad_id, fecha_solicitada y franja son requeridos' })
@@ -244,14 +252,33 @@ export async function createVisita(req, res) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
 
+  // El cliente dice en qué habitación y qué tipo de trabajo (el trabajo en
+  // sí lo arma el sistema después de la visita del técnico)
+  let habitacionId = null
+  if (habitacion_id) {
+    const [[hab]] = await pool.execute(
+      `SELECT id FROM habitaciones WHERE id = ? AND propiedad_id = ? AND activo = 1`,
+      [habitacion_id, propiedad_id]
+    )
+    if (!hab) return res.status(400).json({ error: 'Esa habitación no es de este lugar' })
+    habitacionId = hab.id
+  }
+  let tipoTrabajoId = Number(tipo_trabajo_id) || null
+  if (motivo === 'plano_electrico' && !tipoTrabajoId) {
+    const [[elec]] = await pool.execute(
+      `SELECT id FROM tipos_trabajo WHERE activo = 1 AND (nombre LIKE '%léctric%' OR nombre LIKE '%lectric%') ORDER BY id LIMIT 1`
+    )
+    tipoTrabajoId = elec?.id || null
+  }
+
   // Asignar técnico automáticamente
   const tecnico = await asignarTecnico(prop.zona_id, fecha_solicitada, franja, 1)
 
   const [r] = await pool.execute(
     `INSERT INTO visitas_tecnicas
-     (propiedad_id, cliente_id, zona_id, fecha_solicitada, franja, tecnico_asignado_id, notas_cliente)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [propiedad_id, prop.cliente_id, prop.zona_id, fecha_solicitada, franja,
+     (propiedad_id, habitacion_id, tipo_trabajo_id, motivo, cliente_id, zona_id, fecha_solicitada, franja, tecnico_asignado_id, notas_cliente)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [propiedad_id, habitacionId, tipoTrabajoId, motivo, prop.cliente_id, prop.zona_id, fecha_solicitada, franja,
      tecnico?.tecnico_id || null, notas_cliente || null]
   )
 
@@ -270,8 +297,10 @@ export async function createVisita(req, res) {
 
   // Notificar a admins
   await notificarAdmins(
-    'Nueva solicitud de visita',
-    `Se solicitó una visita para el ${fecha_solicitada} (${franja})`,
+    motivo === 'plano_electrico' ? 'Pedido de plano eléctrico' : 'Nueva solicitud de visita',
+    motivo === 'plano_electrico'
+      ? `Un cliente pidió el plano eléctrico de su lugar para el ${fecha_solicitada} (${franja})`
+      : `Se solicitó una visita para el ${fecha_solicitada} (${franja})`,
     'visita',
     visitaId
   )
