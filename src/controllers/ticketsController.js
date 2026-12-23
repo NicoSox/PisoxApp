@@ -70,8 +70,15 @@ export async function listTickets(req, res) {
     `SELECT * FROM tickets ${where} ORDER BY created_at DESC`,
     values
   )
+  // Todos los comentarios juntos: antes era una consulta por ticket
+  const [coms] = tickets.length
+    ? await pool.query('SELECT * FROM ticket_comentarios WHERE ticket_id IN (?) ORDER BY created_at ASC', [tickets.map(t => t.id)])
+    : [[]]
+  const de = new Map(tickets.map(t => [t.id, []]))
+  for (const c of coms) de.get(c.ticket_id)?.push(c)
   for (const t of tickets) {
-    t.comentarios = await getComentarios(t.id)
+    t.comentarios = de.get(t.id)
+    delete t.texto_ocr_raw       // el texto crudo de la foto pesa y las listas no lo usan
   }
   res.json(tickets)
 }
@@ -270,7 +277,8 @@ export async function getStats(req, res) {
       COALESCE(SUM(estado = 'Cerrado'), 0)      AS cerrado
     FROM tickets
   `)
-  res.json(totals)
+  // MySQL devuelve SUM() como texto: sin convertirlo, la app sumaba "4" + "5" = "45"
+  res.json(Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, Number(v)])))
 }
 
 // ── GET /api/meta ─────────────────────────────────────────────────────────────

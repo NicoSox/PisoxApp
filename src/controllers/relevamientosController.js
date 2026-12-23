@@ -54,7 +54,9 @@ export async function listRelevamientos(req, res) {
   let sql = `SELECT r.*, v.fecha_solicitada, v.franja,
              u.nombre as tecnico_nombre,
              tt.nombre as tipo_trabajo, st.nombre as subtipo_trabajo,
-             p.nombre as propiedad_nombre, p.direccion,
+             p.nombre as propiedad_nombre, p.direccion, COALESCE(v.fecha_confirmada, v.fecha_solicitada) as fecha_visita,
+             COALESCE((SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id),
+                      (SELECT cu.nombre FROM clientes c JOIN users cu ON cu.id = c.user_id WHERE c.id = p.cliente_id)) as cliente_nombre,
              (SELECT tc.presupuesto_id FROM trabajos_cliente tc WHERE tc.relevamiento_id = r.id ORDER BY tc.id DESC LIMIT 1) as presupuesto_id
              FROM relevamientos r
              JOIN visitas_tecnicas v ON v.id = r.visita_id

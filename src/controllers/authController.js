@@ -36,6 +36,7 @@ function buildUserResponse(user) {
     // Los clientes con cuenta creada por administración pueden entrar sin mail
     email: String(user.email || '').endsWith('@sin-cuenta.pisox') ? '' : user.email,
     usuario: user.usuario || null,
+    telefono: user.telefono || null,
     debe_cambiar_clave: !!user.debe_cambiar_clave,
     rol: user.rol,
     activo: user.activo,
@@ -180,6 +181,16 @@ export async function login(req, res) {
 }
 
 // POST /api/auth/cambiar-clave { actual, nueva }
+// PUT /api/auth/perfil { nombre, telefono } — cada uno edita lo suyo
+export async function guardarPerfil(req, res) {
+  const nombre = String(req.body.nombre || '').trim(), telefono = String(req.body.telefono || '').trim()
+  if (nombre.length < 2) return res.status(400).json({ error: 'Escribí tu nombre' })
+  if (telefono && (!/^[\d\s()+-]{6,30}$/.test(telefono) || telefono.replace(/\D/g, '').length < 6)) return res.status(400).json({ error: 'El teléfono no parece válido' })
+  await pool.execute('UPDATE users SET nombre = ?, telefono = ? WHERE id = ?', [nombre.slice(0, 120), telefono || null, req.user.id])
+  if (req.user.rol === 'user' && telefono) await pool.execute('UPDATE clientes SET telefono = ? WHERE user_id = ?', [telefono, req.user.id])
+  res.json({ user: buildUserResponse({ ...req.user, nombre: nombre.slice(0, 120), telefono: telefono || null }) })
+}
+
 export async function cambiarClave(req, res) {
   const nueva = String(req.body.nueva || '')
   const error = validatePassword(nueva)

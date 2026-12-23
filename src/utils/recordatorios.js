@@ -6,6 +6,7 @@ import pool from './db.js'
 import { ahora, sumarDias, aHora, configAgenda } from './agenda.js'
 import { cargarZonas, lugar, minutosViaje } from './viajes.js'
 import { vigilarSalidas, olvidarRespuestas } from './salidas.js'
+import { vigilarReasignaciones } from './reasignar.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
 
 export async function enviarRecordatorios(forzar = false) {
@@ -69,6 +70,8 @@ export function iniciarRecordatorios() {
   // Cada dos minutos: a quién le toca salir, y quién no está yendo
   const v = setInterval(() => olvidarRespuestas().then(() => vigilarSalidas()).catch(e => console.error('[salidas]', e.message)), 2 * 60 * 1000)
   v.unref?.()
+  const ra = setInterval(() => vigilarReasignaciones().catch(e => console.error('[reasignar]', e.message)), 5 * 60 * 1000)
+  ra.unref?.()
   const d = setInterval(() => avisarDemoras().catch(e => console.error('[demoras]', e.message)), 5 * 60 * 1000)
   d.unref?.()
   const t = setInterval(() => enviarRecordatorios().catch(e => console.error('[recordatorios]', e.message)), 20 * 60 * 1000)

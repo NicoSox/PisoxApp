@@ -1,4 +1,6 @@
 // src/controllers/trabajosController.js
+import { guardarOpinion } from './opinionesController.js'
+import { buscarAsignacion, pedirOtroTurno, moverTurno } from '../utils/reasignar.js'
 import pool from '../utils/db.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
 import { reservar, liberar, cerrar, proximoTurno, fechaTexto, anticipacionDe, fechaNoPermitida, ahora, esFecha } from '../utils/agenda.js'
@@ -184,13 +186,9 @@ export async function createTrabajo(req, res) {
 
 // PATCH /api/trabajos/:id/calificar { puntaje: 1..5, comentario? } — el cliente
 export async function calificar(req, res) {
-  const puntaje = Math.round(Number(req.body.puntaje))
-  if (!(puntaje >= 1 && puntaje <= 5)) return res.status(400).json({ error: 'Elegí de 1 a 5 estrellas' })
-  const [[t]] = await pool.execute(`SELECT t.id, t.titulo, t.estado, t.puntaje, c.user_id FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id WHERE t.id = ?`, [req.params.id])
-  if (!t || t.user_id !== req.user.id) return res.status(404).json({ error: 'No encontrado' })
-  if (t.estado !== 'completado') return res.status(400).json({ error: 'Se califica cuando el trabajo está terminado' })
-  await pool.execute(`UPDATE trabajos_cliente SET puntaje = ?, comentario_cliente = ? WHERE id = ?`, [puntaje, String(req.body.comentario || '').trim().slice(0, 500) || null, t.id])
-  if (!t.puntaje) await notificarAdmins(puntaje <= 2 ? 'Un cliente quedó disconforme' : 'Nueva calificación', `${'★'.repeat(puntaje)} en "${t.titulo}".`, 'trabajo', t.id)
+  const [[c]] = await pool.execute(`SELECT id FROM clientes WHERE user_id = ?`, [req.user.id])
+  const r = await guardarOpinion({ tipo: 'trabajo', id: req.params.id, clienteId: c?.id, puntaje: req.body.puntaje, comentario: req.body.comentario })
+  if (r.error) return res.status(r.status).json({ error: r.error })
   res.json({ ok: true })
 }
 
@@ -430,7 +428,7 @@ export async function agendarTrabajo(req, res) {
   if (tc.cliente_user_id !== req.user.id && !esAdmin(req.user)) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
-  if (tc.estado !== 'aprobado') {
+  if (tc.estado !== 'aprobado' && !(tc.estado === 'reprogramar' && esAdmin(req.user))) {
     return res.status(400).json({ error: 'Este trabajo todavía no fue aprobado' })
   }
   // Administración puede elegir el técnico a mano (ahí la zona no importa)
@@ -449,7 +447,7 @@ export async function agendarTrabajo(req, res) {
   const tecnico = await reservar(op, async (t) => {
     if (!t) return null
     // Dos toques seguidos en "Confirmar" no agendan dos veces
-    const [u] = await pool.execute(`UPDATE trabajos_cliente SET estado = 'agendado', fecha_inicio = ?, tecnico_id = ? WHERE id = ? AND estado = 'aprobado'`, [fecha, t.tecnico_id, tc.id])
+    const [u] = await pool.execute(`UPDATE trabajos_cliente SET estado = 'agendado', fecha_inicio = ?, tecnico_id = ?, motivo_reprogramacion = NULL, reprogramar_desde = NULL WHERE id = ? AND estado = ?`, [fecha, t.tecnico_id, tc.id, tc.estado])
     if (!u.affectedRows) { ocupado = true; return null }
     await pool.execute(
       `INSERT INTO turnos_agendados (trabajo_id, tecnico_id, fecha, franja, hora, duracion_min, horas_asignadas) VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -475,6 +473,16 @@ export async function agendarTrabajo(req, res) {
 // el cliente no puede, el admin gestiona y vuelve a habilitar el calendario
 // para que el cliente elija una nueva fecha (mismo flujo que agendarTrabajo).
 // ══════════════════════════════════════════════════════════════════════════
+
+// POST /api/trabajos/:id/cambiar-turno { fecha, franja, hora } — el cliente mueve
+// un turno que ya tenía, con la anticipación que pide la empresa
+export async function cambiarTurnoTrabajo(req, res) {
+  const a = await buscarAsignacion('trabajo', Number(req.params.id) || 0)
+  if (!a || (a.user_id !== req.user.id && !esAdmin(req.user))) return res.status(404).json({ error: 'No encontrado' })
+  if (a.estado !== 'agendado') return res.status(400).json({ error: 'Ese trabajo no tiene un turno para cambiar' })
+  const r = await moverTurno(a, req)
+  res.status(r.status || 200).json(r.error ? { error: r.error, proximo: r.proximo } : r)
+}
 
 // PATCH /api/trabajos/:id/reprogramar  { motivo: string }
 // Lo puede pedir el técnico asignado o cualquier staff (admin/superadmin).
@@ -502,34 +510,10 @@ export async function solicitarReprogramacion(req, res) {
     return res.status(400).json({ error: 'Solo se puede reprogramar un trabajo agendado o en curso' })
   }
 
-  // Liberar al técnico: cancela el/los turno(s) agendados activos de este trabajo
-  await liberar('trabajo', tc.id)
-  await pool.execute(
-    `UPDATE turnos_agendados SET estado = 'cancelado'
-     WHERE trabajo_id = ? AND estado IN ('agendado', 'en_curso')`,
-    [tc.id]
-  )
-
-  // El trabajo queda en un estado intermedio a la espera de que el admin
-  // gestione y vuelva a habilitar el calendario para el cliente.
-  await pool.execute(
-    `UPDATE trabajos_cliente
-     SET estado = 'reprogramar', motivo_reprogramacion = ?, tecnico_id = NULL, fecha_inicio = NULL
-     WHERE id = ?`,
-    [motivo.trim(), tc.id]
-  )
-
-  await notificarAdmins(
-    'Trabajo necesita reprogramación',
-    `"${tc.titulo}" necesita reprogramarse. Motivo: ${motivo.trim()}`,
-    'trabajo', tc.id
-  )
-  await notificar(
-    tc.cliente_user_id,
-    'Tu turno fue reprogramado',
-    `Tu trabajo "${tc.titulo}" necesita reprogramarse (${motivo.trim()}). En breve te avisamos las nuevas opciones de fecha.`,
-    'trabajo', tc.id
-  )
+  // Se libera al técnico y el cliente elige otro día en el momento, sin esperar
+  // a que alguien le habilite el calendario. Administración puede dárselo igual.
+  await pedirOtroTurno(await buscarAsignacion('trabajo', tc.id), `Hay que cambiar el día (${motivo.trim().replace(/[.\s]+$/, '')}).`)
+  await notificarAdmins('Trabajo para reprogramar', `"${tc.titulo}": ${motivo.trim()}. Ya le pedimos al cliente que elija otro día.`, 'trabajo', tc.id)
   if (tc.tecnico_id) {
     await notificar(tc.tecnico_id, 'Turno liberado', `Quedaste liberado del trabajo "${tc.titulo}".`, 'trabajo', tc.id)
   }

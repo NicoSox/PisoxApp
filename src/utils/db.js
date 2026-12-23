@@ -16,6 +16,9 @@ const pool = mysql.createPool({
   connectionLimit:    10,
   queueLimit:         0,
   timezone:           '+00:00',
+  // Las fechas sin hora van como 'AAAA-MM-DD'. Como Date llegaban a la app
+  // "2026-07-22T00:00:00.000Z": se veían crudas o corridas un día.
+  dateStrings:        ['DATE'],
   charset:            'utf8mb4',
   collation:          'utf8mb4_unicode_ci',
 })

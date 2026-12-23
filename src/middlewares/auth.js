@@ -18,7 +18,7 @@ export async function requireAuth(req, res, next) {
     }
 
     const [rows] = await pool.execute(
-      `SELECT id, nombre, email, usuario, debe_cambiar_clave, rol, activo, created_at, updated_at, last_login_at
+      `SELECT id, nombre, email, usuario, telefono, debe_cambiar_clave, rol, activo, created_at, updated_at, last_login_at
        FROM users
        WHERE id = ? AND activo = 1`,
       [userId]

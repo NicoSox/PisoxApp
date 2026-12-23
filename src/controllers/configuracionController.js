@@ -38,6 +38,7 @@ export async function updateConfiguracion(req, res) {
 
   const h = c.horas_max_dia === undefined ? null : parseFloat(String(c.horas_max_dia).replace(',', '.'))
   if (h !== null && !(h >= 1 && h <= 12)) return res.status(400).json({ error: 'Las horas por día van de 1 a 12' })
+  for (const [k, t] of [['aviso_baja_horas', 'El aviso del técnico'], ['cambio_cliente_horas', 'El cambio de turno del cliente']]) if (c[k] !== undefined && !(Number(c[k]) >= 0 && Number(c[k]) <= 168)) return res.status(400).json({ error: `${t} va de 0 a 168 horas` })
   if (c.velocidad_kmh !== undefined && !(Number(c.velocidad_kmh) >= 5 && Number(c.velocidad_kmh) <= 90)) return res.status(400).json({ error: 'La velocidad va de 5 a 90 km/h' })
   if (c.horas_pico && !String(c.horas_pico).split(',').every(t => /^\s*([01]\d|2[0-3]):[0-5]\d\s*-\s*([01]\d|2[0-3]):[0-5]\d\s*$/.test(t))) return res.status(400).json({ error: 'Las horas pico van como 07:00-09:00, 12:00-14:00' })
 

@@ -21,6 +21,14 @@ function validatePassword(password) {
   return null
 }
 
+// Teléfono opcional: solo números, espacios, + ( ) -
+function leerTelefono(v) {
+  const t = normalizeText(v)
+  if (t && (!/^[\d\s()+-]{6,30}$/.test(t) || t.replace(/\D/g, '').length < 6)) throw Object.assign(new Error('El teléfono no parece válido'), { status: 400 })
+  return t || null
+}
+const MAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
+
 function normalizeRole(role) {
   const cleanRole = normalizeText(role).toLowerCase()
   return ALLOWED_ROLES.includes(cleanRole) ? cleanRole : null
@@ -38,7 +46,8 @@ function mapUser(row) {
   return {
     id: row.id,
     nombre: row.nombre,
-    email: row.email,
+    email: String(row.email || '').endsWith('@sin-cuenta.pisox') ? '' : row.email,
+    telefono: row.telefono || null,
     rol: row.rol,
     activo: row.activo,
     ml_habilitado: !!row.ml_habilitado,
@@ -52,13 +61,15 @@ function mapUser(row) {
 
 export async function listUsers(req, res) {
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, telefono, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
      FROM users
      ORDER BY created_at DESC`
   )
+  const [zonas] = await pool.query(`SELECT u.id, z.nombre AS zona_base, (SELECT COUNT(*) FROM tecnico_zonas tz WHERE tz.tecnico_id = u.id) AS zonas FROM users u LEFT JOIN zonas z ON z.id = u.zona_base_id WHERE u.rol IN ('tecnico', 'relevador')`)
+  const deZona = new Map(zonas.map(z => [z.id, { zona_base: z.zona_base, zonas: Number(z.zonas) }]))
 
   const esp = await especialidadesDe(rows.filter(r => ['tecnico', 'relevador'].includes(r.rol)).map(r => r.id))
-  res.json(rows.map(r => ({ ...mapUser(r), especialidades: esp[r.id] || [] })))
+  res.json(rows.map(r => ({ ...mapUser(r), especialidades: esp[r.id] || [], ...(deZona.get(r.id) || {}) })))
 }
 
 export async function createUser(req, res) {
@@ -70,7 +81,9 @@ export async function createUser(req, res) {
 
   if (!nombre) return res.status(400).json({ error: 'El nombre es obligatorio' })
   if (!email) return res.status(400).json({ error: 'El email es obligatorio' })
+  if (!MAIL.test(email)) return res.status(400).json({ error: 'El email no parece válido' })
   if (!normalizeRole(rol)) return res.status(400).json({ error: 'Rol inválido' })
+  const telefono = leerTelefono(req.body.telefono)
 
   // Un admin (no superadmin) solo puede agregar técnicos o relevadores al equipo —
   // no puede crear otros admins, superadmins, ni cuentas de cliente.
@@ -95,9 +108,9 @@ export async function createUser(req, res) {
 
   const passwordHash = await bcrypt.hash(password, 10)
   const [result] = await pool.execute(
-    `INSERT INTO users (nombre, email, password_hash, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [nombre, email, passwordHash, rol, activo, mlHabilitado, recibeClientes, haceRelev]
+    `INSERT INTO users (nombre, email, telefono, password_hash, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [nombre, email, telefono, passwordHash, rol, activo, mlHabilitado, recibeClientes, haceRelev]
   )
 
   // Una cuenta de cliente necesita su ficha en "clientes" (lugares, trabajos)
@@ -110,7 +123,7 @@ export async function createUser(req, res) {
   }
 
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, telefono, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
      FROM users
      WHERE id = ?`,
     [result.insertId]
@@ -122,20 +135,24 @@ export async function createUser(req, res) {
 export async function updateUser(req, res) {
   const id = Number(req.params.id)
   const nombre = normalizeText(req.body.nombre)
-  const email = normalizeEmail(req.body.email)
+  let email = normalizeEmail(req.body.email)
   const rol = req.body.rol === undefined ? null : normalizeRole(req.body.rol)
   const activo = req.body.activo === undefined ? null : (req.body.activo ? 1 : 0)
   const password = req.body.password ? String(req.body.password) : ''
 
   if (!id) return res.status(400).json({ error: 'ID inválido' })
   if (!nombre) return res.status(400).json({ error: 'El nombre es obligatorio' })
-  if (!email) return res.status(400).json({ error: 'El email es obligatorio' })
   if (req.body.rol !== undefined && !rol) return res.status(400).json({ error: 'Rol inválido' })
 
   const [currentRows] = await pool.execute('SELECT * FROM users WHERE id = ?', [id])
   if (!currentRows.length) return res.status(404).json({ error: 'Usuario no encontrado' })
 
   const current = currentRows[0]
+  const sinCuenta = String(current.email || '').endsWith('@sin-cuenta.pisox')
+  if (!email && sinCuenta) email = current.email        // cliente sin mail: sigue como está
+  if (!email) return res.status(400).json({ error: 'El email es obligatorio' })
+  if (email !== current.email && !MAIL.test(email)) return res.status(400).json({ error: 'El email no parece válido' })
+  const telefono = req.body.telefono === undefined ? current.telefono : leerTelefono(req.body.telefono)
 
   // El admin general no se puede bajar el rol ni desactivar a sí mismo, y
   // siempre tiene que quedar al menos uno activo (si no, nadie puede
@@ -162,11 +179,12 @@ export async function updateUser(req, res) {
   }
 
   await pool.execute(
-    `UPDATE users SET nombre = ?, email = ?, password_hash = ?, rol = ?, activo = ?
+    `UPDATE users SET nombre = ?, email = ?, telefono = ?, password_hash = ?, rol = ?, activo = ?
      WHERE id = ?`,
     [
       nombre,
       email,
+      telefono,
       passwordHash,
       rol || current.rol,
       activo === null ? current.activo : activo,
@@ -179,7 +197,7 @@ export async function updateUser(req, res) {
   }
 
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, telefono, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
      FROM users
      WHERE id = ?`,
     [id]
@@ -202,6 +220,11 @@ export async function deleteUser(req, res) {
     return res.status(400).json({ error: 'Tiene que quedar al menos un admin general activo' })
   }
 
+  // Con historial no se borra: se llevaría visitas, trabajos y garantías
+  const [[h]] = await pool.query(
+    `SELECT (SELECT COUNT(*) FROM trabajos_cliente WHERE tecnico_id = ?) + (SELECT COUNT(*) FROM visitas_tecnicas WHERE tecnico_asignado_id = ?) + (SELECT COUNT(*) FROM asistencias WHERE user_id = ? AND presente = 1)
+          + (SELECT COUNT(*) FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id WHERE c.user_id = ?) AS n`, [id, id, id, id])
+  if (Number(h.n)) return res.status(409).json({ error: 'Tiene visitas o trabajos en el historial. Desactivalo: no entra más y no se pierde nada.' })
   await pool.execute('DELETE FROM users WHERE id = ?', [id])
   res.json({ ok: true })
 }

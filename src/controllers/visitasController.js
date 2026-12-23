@@ -2,6 +2,7 @@
 import pool from '../utils/db.js'
 import { turnosLibres, reservar, liberar, cerrar, proximoTurno, fechaTexto, configAgenda, fechaNoPermitida, esFecha, anticipacionDe } from '../utils/agenda.js'
 import { getSemanaCiclo } from './scheduleMLController.js'
+import { buscarAsignacion, moverTurno, pedirOtroTurno } from '../utils/reasignar.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
 
 // ── HELPERS DE FECHA (evitan corrimiento de día por UTC) ───────────────────────
@@ -296,8 +297,8 @@ export async function updateVisita(req, res) {
 
   await pool.execute(
     `UPDATE visitas_tecnicas SET estado=?, hora=?, tecnico_asignado_id=?,
-     fecha_confirmada=?, franja_confirmada=?, notas_admin=? WHERE id=?`,
-    [estado || visita.estado, horaFinal || null, tecnico_asignado_id || visita.tecnico_asignado_id,
+     fecha_confirmada=?, franja_confirmada=?, notas_admin=?, reprogramar_desde=NULL WHERE id=?`,
+    [estado || (visita.estado === 'reprogramar' && mueve && tecFinal ? 'confirmada' : visita.estado), horaFinal || null, tecnico_asignado_id || visita.tecnico_asignado_id,
      fecha_confirmada || visita.fecha_confirmada,
      franja_confirmada || visita.franja_confirmada,
      notas_admin || visita.notas_admin, req.params.id]
@@ -306,6 +307,14 @@ export async function updateVisita(req, res) {
   // Avisar al técnico si administración le asignó la visita
   if (tecnico_asignado_id && Number(tecnico_asignado_id) !== visita.tecnico_asignado_id) {
     await notificar(Number(tecnico_asignado_id), 'Nueva visita asignada', 'Te asignaron una visita. Mirala en Mi trabajo.', 'visita', visita.id)
+  }
+
+  // Cambió el día o la hora: se enteran los dos
+  const nuevaFecha = String(fecha_confirmada || visita.fecha_txt).slice(0, 10)
+  if (!['cancelada', 'realizada'].includes(estado) && (nuevaFecha !== visita.fecha_txt || (hora && horaFinal !== visita.hora))) {
+    const txt = `Ahora es el ${fechaTexto(nuevaFecha)}${horaFinal ? ` a las ${horaFinal}` : ''}.`
+    await notificar(visita.user_id, 'Cambió el día de tu visita', txt, 'visita', visita.id)
+    if (tecFinal === visita.tecnico_asignado_id && tecFinal !== req.user.id) await notificar(tecFinal, 'Se movió una visita', txt, 'visita', visita.id)
   }
 
   // Notificar al cliente si cambia estado
@@ -320,5 +329,24 @@ export async function updateVisita(req, res) {
     }
   }
 
+  res.json({ ok: true })
+}
+
+// POST /api/visitas/:id/elegir-turno { fecha, franja, hora } — el cliente elige el
+// día nuevo (porque no pudimos ir) o cambia el que tenía, con anticipación
+export async function elegirTurno(req, res) {
+  const a = await buscarAsignacion('visita', Number(req.params.id) || 0)
+  if (!a || (a.user_id !== req.user.id && !['admin', 'superadmin'].includes(req.user.rol))) return res.status(404).json({ error: 'No encontrada' })
+  if (!a.activa && a.estado !== 'reprogramar') return res.status(400).json({ error: 'Esa visita ya no se puede cambiar' })
+  const r = await moverTurno(a, req)
+  res.status(r.status || 200).json(r.error ? { error: r.error, proximo: r.proximo } : r)
+}
+
+// POST /api/visitas/:id/pedir-otro-turno — administración: que elija el cliente
+export async function pedirReprogramar(req, res) {
+  const a = await buscarAsignacion('visita', Number(req.params.id) || 0)
+  if (!a?.activa) return res.status(404).json({ error: 'No encontrada' })
+  await pedirOtroTurno(a, 'Hay que cambiar el día.')
+  if (a.tecnico_id) await notificar(a.tecnico_id, 'Se movió una visita', `La visita en "${a.lugar}" pasa a otro día y ya no la tenés.`, 'visita', a.id)
   res.json({ ok: true })
 }

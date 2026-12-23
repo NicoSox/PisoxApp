@@ -12,6 +12,7 @@
 //     otro a la tarde.
 //   · Entre una casa y otra tiene que alcanzar el tiempo de viaje.
 //   · Si administración le asignó un técnico al cliente, va ese (o solo ese).
+//   · Después, los técnicos favoritos del cliente, siempre que tengan lugar.
 //   · Si no, se elige primero al que vive en la zona; si está ocupado, al que ya anda
 //     cerca ese día; y a igualdad, al que menos se desvía y menos carga tiene.
 //   · Los días de Mercado Libre van aparte: ese día no se le da calle.
@@ -87,15 +88,29 @@ async function tecnicoFijo(propiedadId, para) {
      WHERE p.id = ? AND u.activo = 1 AND u.rol IN (?)`, [propiedadId, para === 'trabajo' ? ['tecnico'] : ['tecnico', 'relevador']])
   return t ? { ...t, fijo: true } : null
 }
-async function quienesVan(op) {
+// Los favoritos del cliente van primero si pueden, y el que le dejó una mala
+// impresión (1 o 2 estrellas la última vez) queda para el final.
+async function conGustos(tecs, propiedadId, prefiereId) {
+  if (!propiedadId || !tecs.length) return tecs
+  const [fav] = await pool.query(`SELECT f.tecnico_id FROM propiedades p JOIN clientes_favoritos f ON f.cliente_id = p.cliente_id WHERE p.id = ?`, [propiedadId])
+  const [mal] = await pool.query(
+    `SELECT c.tecnico_id FROM propiedades p JOIN calificaciones c ON c.cliente_id = p.cliente_id
+     WHERE p.id = ? AND c.puntaje <= 2 AND NOT EXISTS (SELECT 1 FROM calificaciones d WHERE d.cliente_id = c.cliente_id AND d.tecnico_id = c.tecnico_id AND d.puntaje IS NOT NULL AND d.id > c.id)`, [propiedadId])
+  const f = new Set(fav.map(x => x.tecnico_id)), m = new Set(mal.map(x => x.tecnico_id))
+  return tecs.map(t => ({ ...t, favorito: f.has(t.tecnico_id), sigue: t.tecnico_id === prefiereId, evitar: m.has(t.tecnico_id) && !f.has(t.tecnico_id) }))
+}
+async function quienesVan(op) { return conGustos(await quienesPueden(op), op.propiedadId, op.prefiereId) }
+async function quienesPueden(op) {
   const tecs = await candidatos(op)
   if (op.soloId) return tecs
   const f = await tecnicoFijo(op.propiedadId, op.para)
   if (!f) return tecs
-  const puede = f.tecnico_id !== op.excluirId
+  const puede = !fuera(op.excluirId).includes(f.tecnico_id)
   if (f.solo) return puede ? [f] : []
   return [...(puede ? [f] : []), ...tecs.filter(t => t.tecnico_id !== f.tecnico_id)]
 }
+
+const fuera = (x) => [x].flat().filter(Boolean)      // uno o varios que no van
 
 // Quiénes pueden: de la zona, habilitados para relevar o ejecutar, y del rubro
 export async function candidatos({ zonaId, tipoTrabajoId = null, para = 'visita', excluirId = null, soloId = null }) {
@@ -109,8 +124,8 @@ export async function candidatos({ zonaId, tipoTrabajoId = null, para = 'visita'
     : "u.rol IN ('tecnico', 'relevador') AND u.hace_relevamientos = 1"
   const [r] = await pool.query(
     `SELECT DISTINCT tz.tecnico_id, u.nombre, u.zona_base_id FROM tecnico_zonas tz JOIN users u ON u.id = tz.tecnico_id
-     WHERE tz.zona_id = ? AND u.activo = 1 AND ${quienes}${esp.sql}${excluirId ? ' AND tz.tecnico_id <> ?' : ''}`,
-    [zonaId, ...esp.params, ...(excluirId ? [excluirId] : [])])
+     WHERE tz.zona_id = ? AND u.activo = 1 AND ${quienes}${esp.sql}${fuera(excluirId).length ? ' AND tz.tecnico_id NOT IN (?)' : ''}`,
+    [zonaId, ...esp.params, ...(fuera(excluirId).length ? [fuera(excluirId)] : [])])
   return r
 }
 
@@ -248,7 +263,7 @@ function conveniencia(o, tec, seg, donde) {
     .some(([b, x, y, sale]) => { const v = minutosViaje(cfg, b.lugar, donde, sale); return v <= 25 && hueco(cfg, x, y) - v < 45 })
   return { nivel, desvio: Math.round(desvio / 10), carga: jornada(cfg, hay), pegado }
 }
-const mejorPrimero = (x, y) => (y.fijo ? 1 : 0) - (x.fijo ? 1 : 0) || x.nivel - y.nivel || x.desvio - y.desvio || x.carga - y.carga || x.tecnico_id - y.tecnico_id
+const mejorPrimero = (x, y) => (y.fijo ? 1 : 0) - (x.fijo ? 1 : 0) || (x.evitar ? 1 : 0) - (y.evitar ? 1 : 0) || (y.favorito ? 1 : 0) - (x.favorito ? 1 : 0) || (y.sigue ? 1 : 0) - (x.sigue ? 1 : 0) || x.nivel - y.nivel || x.desvio - y.desvio || x.carga - y.carga || x.tecnico_id - y.tecnico_id
 
 /**
  * Turnos libres entre dos fechas: [{ fecha, franja, disponible, horas: ['08:00', ...], recomendadas }]
@@ -269,25 +284,28 @@ export async function turnosLibres({ zonaId, propiedadId, soloId = null, desde, 
   const dias = para === 'trabajo' ? cfg.laborales : cfg.relevamiento
   const o = await cargarOcupacion(cfg, tecs, ini, sumarDias(fin, 45))
   const donde = await lugarDe(o.zonas, propiedadId, zonaId)
-  const res = []
+  const res = [], hayFav = tecs.some(t => t.favorito)
   for (let f = ini; f <= fin; f = sumarDias(f, 1)) {
     if (!seTrabaja(cfg, dias, f)) continue
     for (const franja of FRANJAS) {
       const [a, b] = cfg.franjas[franja]
-      const horas = [], recomendadas = []
+      const horas = [], recomendadas = [], favoritas = []
       for (let m = a; m < b; m += PASO) {
         if (f === hoy.fecha && m <= hoy.min) continue
-        let hay = false, cerca = false
+        let hay = false, cerca = false, fav = false
         for (const t of tecs) {
           const seg = encajar(o, t.tecnico_id, f, franja, m, dur, dias, donde)
           if (!seg) continue
           hay = true
-          if (cfg.viajes && delDia(o, t.tecnico_id, f).length && conveniencia(o, t.tecnico_id, seg, donde).pegado) { cerca = true; break }
+          if (t.favorito) fav = true
+          if (!cerca && cfg.viajes && delDia(o, t.tecnico_id, f).length && conveniencia(o, t.tecnico_id, seg, donde).pegado) cerca = true
+          if (cerca && (fav || !hayFav)) break
         }
         if (hay) horas.push(aHora(m))
         if (cerca) recomendadas.push(aHora(m))
+        if (fav) favoritas.push(aHora(m))
       }
-      if (horas.length) res.push({ fecha: f, franja, disponible: true, horas, recomendadas })
+      if (horas.length) res.push({ fecha: f, franja, disponible: true, horas, recomendadas, favoritas })
     }
   }
   return res
@@ -312,7 +330,7 @@ export const fechaTexto = (f) => new Intl.DateTimeFormat('es-AR', { weekday: 'lo
  * (con soloId, op.motivo queda con la explicación).
  */
 export async function reservar(op, guardar) {
-  const { zonaId, propiedadId, fecha, franja, hora, dur, tipoTrabajoId, para, excluirId, soloId, forzar, tipo } = op
+  const { zonaId, propiedadId, fecha, franja, hora, dur, tipoTrabajoId, para, excluirId, soloId, prefiereId, forzar, tipo } = op
   const con = await pool.getConnection()
   try {
     const [[l]] = await con.query(`SELECT GET_LOCK('pisox_agenda', 15) AS ok`)
@@ -321,7 +339,7 @@ export async function reservar(op, guardar) {
     const dias = para === 'trabajo' ? cfg.laborales : cfg.relevamiento
     let elegido = null
     if (FRANJAS.includes(franja) && (seTrabaja(cfg, dias, fecha) || soloId)) {
-      const tecs = await quienesVan({ zonaId, propiedadId, tipoTrabajoId, para, excluirId, soloId })
+      const tecs = await quienesVan({ zonaId, propiedadId, tipoTrabajoId, para, excluirId, soloId, prefiereId })
       const o = await cargarOcupacion(cfg, tecs, fecha, sumarDias(fecha, 45))
       const donde = await lugarDe(o.zonas, propiedadId, zonaId)
       const [a, b] = cfg.franjas[franja]

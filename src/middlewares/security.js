@@ -1,5 +1,16 @@
 const WINDOW_MS = 60 * 1000
-const MAX_REQUESTS_PER_WINDOW = 120
+const MAX_REQUESTS_PER_WINDOW = 240
+// Lo que las apps piden solas (avisos, próximo trabajo, posición) tiene su propio
+// cupo: si una versión vieja se pone a repetirlo, no le frena lo que la persona toca.
+const MAX_AUTOMATICO = 40
+const AUTOMATICO = [
+  ['GET', /^\/api\/turnos\/notificaciones\/?$/],
+  ['GET', /^\/api\/ubicacion\/proximo\/?$/],
+  ['POST', /^\/api\/ubicacion\/mia\/?$/],
+  ['PUT', /^\/api\/clientes\/me\/push-token\/?$/],
+]
+// Entrar o registrarse, por IP: detrás del proxy la pueden compartir varios
+const MAX_ENTRAR = 120
 
 const requestBuckets = new Map()
 
@@ -10,6 +21,12 @@ function getClientKey(req) {
   if (token && !req.path.startsWith('/api/auth')) return `t:${token.slice(-40)}`
   return req.ip || req.connection?.remoteAddress || 'unknown'
 }
+
+// Las sesiones que ya no se usan no quedan ocupando memoria
+setInterval(() => {
+  const now = Date.now()
+  for (const [k, b] of requestBuckets) if (now - b.startedAt > WINDOW_MS) requestBuckets.delete(k)
+}, 5 * WINDOW_MS).unref?.()
 
 function cleanupBucket(clientKey, now) {
   const bucket = requestBuckets.get(clientKey)
@@ -33,7 +50,9 @@ export function securityHeaders(_req, res, next) {
 
 export function simpleRateLimit(req, res, next) {
   const now = Date.now()
-  const clientKey = getClientKey(req)
+  const solo = AUTOMATICO.some(([m, r]) => m === req.method && r.test(req.path))
+  const clientKey = `${solo ? 'auto:' : ''}${getClientKey(req)}`
+  const tope = solo ? MAX_AUTOMATICO : req.path.startsWith('/api/auth') ? MAX_ENTRAR : MAX_REQUESTS_PER_WINDOW
   const bucket = cleanupBucket(clientKey, now)
 
   if (!bucket) {
@@ -43,8 +62,9 @@ export function simpleRateLimit(req, res, next) {
 
   bucket.count += 1
 
-  if (bucket.count > MAX_REQUESTS_PER_WINDOW) {
-    return res.status(429).json({ error: 'Demasiadas solicitudes. Intentá más tarde.' })
+  if (bucket.count > tope) {
+    res.setHeader('Retry-After', Math.ceil((bucket.startedAt + WINDOW_MS - now) / 1000))
+    return res.status(429).json({ error: 'Demasiadas solicitudes. Esperá un minuto y probá de nuevo.' })
   }
 
   next()
@@ -79,4 +99,4 @@ export function rejectLargeUploads(req, res, next) {
   }
 
   next()
-}
+}

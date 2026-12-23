@@ -29,18 +29,21 @@ export async function listChats(req, res) {
            u2.nombre as responsable_nombre, u2.rol as responsable_rol,
            p.nombre as propiedad_nombre,
            cu.nombre as cliente_nombre,
-           tk.codigo as ticket_codigo, tk.titulo as ticket_titulo,
-           (SELECT mensaje FROM chat_mensajes m WHERE m.chat_id = c.id ORDER BY m.created_at DESC LIMIT 1) as ultimo_mensaje,
-           (SELECT created_at FROM chat_mensajes m WHERE m.chat_id = c.id ORDER BY m.created_at DESC LIMIT 1) as ultimo_mensaje_at,
+           tk.codigo as ticket_codigo, tk.titulo as ticket_titulo, tj.titulo as trabajo_titulo,
+           (SELECT mensaje FROM chat_mensajes m WHERE m.chat_id = c.id ORDER BY m.id DESC LIMIT 1) as ultimo_mensaje,
+           (SELECT autor_id FROM chat_mensajes m WHERE m.chat_id = c.id ORDER BY m.id DESC LIMIT 1) as ultimo_autor_id,
+           (SELECT created_at FROM chat_mensajes m WHERE m.chat_id = c.id ORDER BY m.id DESC LIMIT 1) as ultimo_mensaje_at,
            (SELECT COUNT(*) FROM chat_mensajes m WHERE m.chat_id = c.id) as total_mensajes
     FROM chats c
     JOIN users u1 ON u1.id = c.iniciado_por_id
     LEFT JOIN users u2 ON u2.id = c.responsable_id
     LEFT JOIN visitas_tecnicas v ON v.id = c.visita_id
-    LEFT JOIN propiedades p ON p.id = v.propiedad_id
-    LEFT JOIN clientes cl ON cl.id = v.cliente_id
+    LEFT JOIN trabajos_cliente tw ON tw.id = c.trabajo_id
+    LEFT JOIN propiedades p ON p.id = COALESCE(v.propiedad_id, tw.propiedad_id)
+    LEFT JOIN clientes cl ON cl.id = COALESCE(v.cliente_id, tw.cliente_id)
     LEFT JOIN users cu ON cu.id = cl.user_id
     LEFT JOIN tickets tk ON tk.id = c.ticket_id
+    LEFT JOIN trabajos_cliente tj ON tj.id = c.trabajo_id
     WHERE 1=1`
   const params = []
 
@@ -77,6 +80,7 @@ export async function getChat(req, res) {
      LEFT JOIN clientes cl ON cl.id = v.cliente_id
      LEFT JOIN users cu ON cu.id = cl.user_id
      LEFT JOIN tickets tk ON tk.id = c.ticket_id
+    LEFT JOIN trabajos_cliente tj ON tj.id = c.trabajo_id
      WHERE c.id = ?`,
     [req.params.id]
   )
@@ -91,14 +95,15 @@ export async function getMensajes(req, res) {
   if (!chat) return res.status(404).json({ error: 'No encontrado' })
   if (!puedeVer(chat, req.user)) return res.status(403).json({ error: 'Sin permisos' })
 
-  const { since } = req.query
+  const { since, despues_de } = req.query   // despues_de: último id visto (dos mensajes pueden caer en el mismo segundo)
   let sql = `SELECT m.*, u.nombre as autor_nombre, u.rol as autor_rol
              FROM chat_mensajes m
              JOIN users u ON u.id = m.autor_id
              WHERE m.chat_id = ?`
   const params = [req.params.id]
-  if (since) { sql += ' AND m.created_at > ?'; params.push(since) }
-  sql += ' ORDER BY m.created_at ASC'
+  if (Number(despues_de)) { sql += ' AND m.id > ?'; params.push(Number(despues_de)) }
+  else if (since) { sql += ' AND m.created_at > ?'; params.push(since) }
+  sql += ' ORDER BY m.created_at ASC, m.id ASC'
 
   const [rows] = await pool.execute(sql, params)
   res.json(rows)
@@ -106,7 +111,7 @@ export async function getMensajes(req, res) {
 
 // ── CREAR CHAT ─────────────────────────────────────────────────────────────
 export async function crearChat(req, res) {
-  const { mensaje, visita_id, ticket_id, destino } = req.body
+  const { mensaje, visita_id, ticket_id, trabajo_id, destino, para_id } = req.body
   let { tipo } = req.body
 
   if (!mensaje?.trim()) return res.status(400).json({ error: 'El mensaje es requerido' })
@@ -115,7 +120,29 @@ export async function crearChat(req, res) {
   let visitaIdFinal = null
   let ticketIdFinal = null
 
-  if (req.user.rol === 'user') {
+  let trabajoIdFinal = null
+  const equipo = ['tecnico', 'relevador', 'admin', 'superadmin'].includes(req.user.rol), admin = ['admin', 'superadmin'].includes(req.user.rol)
+
+  if (equipo && trabajo_id) {
+    // Sobre un trabajo activo: a administración o al cliente
+    const [[t]] = await pool.execute(`SELECT t.id, t.tecnico_id, c.user_id FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id WHERE t.id = ?`, [trabajo_id])
+    if (!t || (!admin && t.tecnico_id !== req.user.id)) return res.status(404).json({ error: 'No tenés ese trabajo' })
+    trabajoIdFinal = t.id
+    const aQuien = destino === 'cliente' ? t.user_id : destino === 'tecnico' && admin ? t.tecnico_id : null
+    if (destino && destino !== 'admin' && !aQuien) return res.status(400).json({ error: 'Ese trabajo todavía no tiene técnico' })
+    tipo = destino === 'cliente' ? 'tecnico' : 'equipo'
+    responsableId = aQuien
+  } else if (admin && visita_id && ['cliente', 'tecnico'].includes(destino)) {
+    const [[v]] = await pool.execute(`SELECT v.id, v.tecnico_asignado_id, c.user_id FROM visitas_tecnicas v JOIN clientes c ON c.id = v.cliente_id WHERE v.id = ?`, [visita_id])
+    responsableId = destino === 'cliente' ? v?.user_id : v?.tecnico_asignado_id
+    if (!responsableId) return res.status(400).json({ error: v ? 'Esa visita todavía no tiene técnico' : 'Visita no encontrada' })
+    visitaIdFinal = v.id; tipo = destino === 'cliente' ? 'tecnico' : 'equipo'
+  } else if (admin && Number(para_id)) {
+    // Administración le escribe a alguien del equipo
+    const [[u]] = await pool.execute(`SELECT id FROM users WHERE id = ? AND activo = 1 AND rol <> 'user'`, [Number(para_id)])
+    if (!u || u.id === req.user.id) return res.status(404).json({ error: 'No encontramos a esa persona' })
+    responsableId = u.id; tipo = 'equipo'
+  } else if (req.user.rol === 'user') {
     // Cliente: 'soporte' (va a la cola) o 'tecnico' (sobre una visita con técnico ya asignado)
     if (tipo === 'tecnico') {
       if (!visita_id) return res.status(400).json({ error: 'visita_id es requerido para chatear con el técnico' })
@@ -186,9 +213,9 @@ export async function crearChat(req, res) {
   // que ya vienen en la respuesta de listChats/getChat, igual que hace con
   // el resto de los textos de la UI.
   const [r] = await pool.execute(
-    `INSERT INTO chats (iniciado_por_id, responsable_id, tipo, visita_id, ticket_id)
-     VALUES (?, ?, ?, ?, ?)`,
-    [req.user.id, responsableId, tipo, visitaIdFinal, ticketIdFinal]
+    `INSERT INTO chats (iniciado_por_id, responsable_id, tipo, visita_id, ticket_id, trabajo_id)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [req.user.id, responsableId, tipo, visitaIdFinal, ticketIdFinal, trabajoIdFinal]
   )
   const chatId = r.insertId
 
@@ -208,6 +235,22 @@ export async function crearChat(req, res) {
 }
 
 // ── ENVIAR MENSAJE ─────────────────────────────────────────────────────────
+// GET /api/chat/activos — clientes con algo en curso, para escribir sobre eso.
+// El técnico ve lo suyo; administración, todo.
+export async function listarActivos(req, res) {
+  if (req.user.rol === 'user') return res.status(403).json({ error: 'Sin permisos' })
+  const mio = ['tecnico', 'relevador'].includes(req.user.rol), p = mio ? [req.user.id] : []
+  const [v] = await pool.query(
+    `SELECT 'visita' AS tipo, v.id AS ref_id, u.nombre AS cliente, p.nombre AS lugar, COALESCE(tt.nombre, 'Visita técnica') AS titulo, COALESCE(v.fecha_confirmada, v.fecha_solicitada) AS fecha, v.estado, t.nombre AS tecnico
+     FROM visitas_tecnicas v JOIN propiedades p ON p.id = v.propiedad_id JOIN clientes c ON c.id = v.cliente_id JOIN users u ON u.id = c.user_id LEFT JOIN tipos_trabajo tt ON tt.id = v.tipo_trabajo_id LEFT JOIN users t ON t.id = v.tecnico_asignado_id
+     WHERE v.estado IN ('pendiente', 'confirmada', 'reprogramar') AND COALESCE(v.fecha_confirmada, v.fecha_solicitada) >= DATE_SUB(CURDATE(), INTERVAL 15 DAY)${mio ? ' AND v.tecnico_asignado_id = ?' : ''}`, p)
+  const [j] = await pool.query(
+    `SELECT 'trabajo' AS tipo, tc.id AS ref_id, u.nombre AS cliente, p.nombre AS lugar, tc.titulo, tc.fecha_inicio AS fecha, tc.estado, t.nombre AS tecnico
+     FROM trabajos_cliente tc JOIN propiedades p ON p.id = tc.propiedad_id JOIN clientes c ON c.id = tc.cliente_id JOIN users u ON u.id = c.user_id LEFT JOIN users t ON t.id = tc.tecnico_id
+     WHERE tc.estado IN ('presupuestado', 'aprobado', 'agendado', 'en_curso', 'reprogramar')${mio ? ' AND tc.tecnico_id = ?' : ''}`, p)
+  res.json([...j, ...v].sort((a, b) => a.cliente.localeCompare(b.cliente) || String(a.fecha || '9').localeCompare(String(b.fecha || '9'))))
+}
+
 export async function enviarMensaje(req, res) {
   const { mensaje } = req.body
   if (!mensaje?.trim()) return res.status(400).json({ error: 'El mensaje es requerido' })

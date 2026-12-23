@@ -82,8 +82,10 @@ export async function marcar(req, res) {
   if (!abiertos.includes(a.estado) || (evento === 'llegada' && ['realizada', 'completado'].includes(a.estado))) {
     return res.status(400).json({ error: 'Ese trabajo ya no está pendiente' })
   }
-  const p = coordenada(req.body.lat, req.body.lng)
-  if (!p) return res.status(400).json({ error: 'No llegó la ubicación del GPS' })
+  // Sin señal igual se puede marcar: queda como "sin verificar" y se avisa
+  const sinGps = req.body.sin_gps === true
+  const p = sinGps ? null : coordenada(req.body.lat, req.body.lng)
+  if (!p && !sinGps) return res.status(400).json({ error: 'No llegó la ubicación del GPS' })
   const precision = Math.round(Number(req.body.precision) || 0)
   if (precision > 500) return res.status(422).json({ error: `El GPS está muy impreciso (±${enMetros(precision)}). Salí a un lugar abierto y probá de nuevo.` })
 
@@ -96,11 +98,11 @@ export async function marcar(req, res) {
 
   const cfg = await configAgenda()
   const simulada = req.body.simulada ? 1 : 0
-  const { distancia, en_lugar } = comparar({ ...p, precision, simulada }, coordenada(a.lat, a.lng), cfg.radioLlegada)
+  const { distancia, en_lugar } = sinGps ? { distancia: null, en_lugar: null } : comparar({ ...p, precision, simulada }, coordenada(a.lat, a.lng), cfg.radioLlegada)
   await pool.query(
     `INSERT INTO marcas_tecnico (tipo, ref_id, tecnico_id, evento, fecha, lat, lng, precision_m, distancia_m, en_lugar, simulada)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [tipo, a.id, req.user.id, evento, hoy, p.lat, p.lng, precision, distancia, en_lugar, simulada])
+    [tipo, a.id, req.user.id, evento, hoy, p?.lat ?? null, p?.lng ?? null, sinGps ? null : precision, distancia, en_lugar, simulada])
 
   if (evento === 'llegada' && en_lugar !== 0) await cerrarViaje(req.user.id, tipo, a.id)
   if (evento === 'llegada') {
@@ -110,6 +112,7 @@ export async function marcar(req, res) {
     }
     if (en_lugar === 1) await notificar(a.user_id, 'Llegó el técnico', `${req.user.nombre} ya está en "${a.lugar}".`, tipo, a.id)
   }
+  if (sinGps) await notificarAdmins(`${evento === 'llegada' ? 'Llegada' : 'Salida'} sin verificar`, `${req.user.nombre} marcó la ${evento} de "${a.titulo}" (${a.lugar}) sin señal de GPS.`, tipo, a.id)
   if (en_lugar === 0) {
     await notificarAdmins(evento === 'llegada' ? 'Llegada marcada lejos del lugar' : 'Salida marcada lejos del lugar',
       `${req.user.nombre} marcó la ${evento} de "${a.titulo}" (${a.lugar}) a ${enMetros(distancia)} de la casa${simulada ? ', con una ubicación simulada' : ''}.`, tipo, a.id)
@@ -129,7 +132,7 @@ export async function verMarcas(req, res) {
     [tipo, a.id, ...(TECNICO(req.user) ? [req.user.id] : [])])
   res.json({
     propiedad_id: a.propiedad_id, lugar: coordenada(a.lat, a.lng),
-    marcas: rows.map(r => ({ ...r, lat: Number(r.lat), lng: Number(r.lng), en_lugar: r.en_lugar === null ? null : !!r.en_lugar, simulada: !!r.simulada })),
+    marcas: rows.map(r => ({ ...r, lat: r.lat == null ? null : Number(r.lat), lng: r.lng == null ? null : Number(r.lng), en_lugar: r.en_lugar === null ? null : !!r.en_lugar, simulada: !!r.simulada })),
   })
 }
 
@@ -147,6 +150,7 @@ export async function ubicarLugar(req, res) {
      LEFT JOIN trabajos_cliente t ON m.tipo = 'trabajo' AND t.id = m.ref_id
      WHERE COALESCE(v.propiedad_id, t.propiedad_id) = ?`, [req.params.id])
   for (const m of ms) {
+    if (m.lat == null) continue
     const c = comparar({ lat: Number(m.lat), lng: Number(m.lng), precision: m.precision_m, simulada: m.simulada }, p, cfg.radioLlegada)
     await pool.query(`UPDATE marcas_tecnico SET distancia_m = ?, en_lugar = ? WHERE id = ?`, [c.distancia, c.en_lugar, m.id])
   }

@@ -5,10 +5,13 @@
 import pool from '../utils/db.js'
 import { propiedadAccesible, prepararTrabajo } from '../utils/garantia.js'
 
+const hoyAR = () => new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10)   // el día en Argentina
+
 const TRABAJO_COLS = `
   tc.id, tc.titulo, tc.descripcion, tc.estado, tc.fecha_inicio, tc.fecha_fin,
   tc.garantia_meses, tc.garantia_hasta, tc.foto_portada_url, tc.propiedad_id,
   tc.habitacion_id, tc.entidad_id, tc.tipo_trabajo_id, tc.created_at,
+  (SELECT ta.hora FROM turnos_agendados ta WHERE ta.trabajo_id = tc.id AND ta.estado <> 'cancelado' ORDER BY ta.id DESC LIMIT 1) AS hora,
   tt.nombre AS tipo_trabajo, tt.icono, st.nombre AS subtipo_trabajo,
   h.nombre AS habitacion_nombre, e.nombre AS entidad_nombre,
   p.nombre AS propiedad_nombre`
@@ -24,7 +27,7 @@ const TRABAJO_JOINS = `
 export async function resumenCliente(req, res) {
   const [[cli]] = await pool.execute(`SELECT id, profesional FROM clientes WHERE user_id = ?`, [req.user.id])
   if (!cli) {
-    return res.json({ lugares: [], totales: { lugares: 0, en_curso: 0, garantias_vigentes: 0, por_vencer: 0, presupuestos: 0 }, proximas_visitas: [], atencion: [] })
+    return res.json({ lugares: [], totales: { lugares: 0, en_curso: 0, garantias_vigentes: 0, por_vencer: 0, presupuestos: 0 }, proximas_visitas: [], proximos_trabajos: [], atencion: [] })
   }
 
   const [lugares] = await pool.execute(
@@ -63,10 +66,15 @@ export async function resumenCliente(req, res) {
      LEFT JOIN tipos_trabajo tt ON tt.id = v.tipo_trabajo_id
      LEFT JOIN users t ON t.id = v.tecnico_asignado_id
      WHERE v.cliente_id = ? AND v.estado IN ('pendiente','confirmada')
+       AND COALESCE(v.fecha_confirmada, v.fecha_solicitada) >= DATE(DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3 HOUR))
      ORDER BY COALESCE(v.fecha_confirmada, v.fecha_solicitada) ASC
      LIMIT 10`,
     [cli.id]
   )
+
+  const [elegir] = await pool.execute(
+    `SELECT v.id, v.propiedad_id, v.motivo, p.nombre AS propiedad_nombre, tt.nombre AS tipo_trabajo FROM visitas_tecnicas v JOIN propiedades p ON p.id = v.propiedad_id
+     LEFT JOIN tipos_trabajo tt ON tt.id = v.tipo_trabajo_id WHERE v.cliente_id = ? AND v.estado = 'reprogramar' ORDER BY v.id`, [cli.id])
 
   // Lo que necesita que el cliente haga algo: presupuestos para responder,
   // trabajos aprobados para agendar, garantías por vencer.
@@ -85,6 +93,9 @@ export async function resumenCliente(req, res) {
       presupuestos: trabajos.filter(t => t.estado === 'presupuestado').length,
     },
     proximas_visitas: visitas,
+    visitas_elegir: elegir,
+    proximos_trabajos: trabajos.filter(t => t.estado === 'en_curso' || (t.estado === 'agendado' && String(t.fecha_inicio || '').slice(0, 10) >= hoyAR()))
+      .sort((a, b) => String(a.fecha_inicio).localeCompare(String(b.fecha_inicio))).slice(0, 5),
     atencion,
   })
 }

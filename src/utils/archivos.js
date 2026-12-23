@@ -197,8 +197,35 @@ export async function servirDeDrive(req, res, next) {
   } catch (e) { console.error('[drive] No se pudo traer', nombre, e.message); if (!res.headersSent) res.status(502).json({ error: 'No se pudo abrir el archivo, probá de nuevo' }) }
 }
 
+// ── Miniaturas: /uploads/foto.webp?w=400 ────────────────────────────────────
+// Las listas mostraban la foto entera en un cuadradito. Se arman la primera vez
+// y quedan guardadas aparte. Con cualquier problema se manda la original.
+const MINI = path.join(DIR, 'mini'), ANCHOS = [400, 1000], armando = new Map()
+export async function miniatura(req, res, next) {
+  const w = Number(req.query.w), nombre = String(req.path || '').slice(1)
+  if (req.method !== 'GET' || !ANCHOS.includes(w) || !NOMBRE.test(nombre) || nombre.includes('..') || !mimeDe(nombre).startsWith('image/')) return next()
+  const destino = path.join(MINI, `${w}_${nombre}.webp`)
+  try {
+    if (!(await fs.stat(destino).catch(() => null))) {
+      const origen = path.join(DIR, nombre)
+      if (!(await fs.stat(origen).catch(() => null))) return next()      // está en Drive: la trae el siguiente
+      if (!armando.has(destino)) {
+        armando.set(destino, (async () => {
+          await fs.mkdir(MINI, { recursive: true })
+          const tmp = `${destino}.${process.pid}.part`
+          await sharp(origen, { limitInputPixels: 80e6 }).rotate().resize({ width: w, height: w, fit: 'inside', withoutEnlargement: true }).webp({ quality: 74, effort: 3 }).toFile(tmp)
+          await fs.rename(tmp, destino)
+        })().finally(() => armando.delete(destino)))
+      }
+      await armando.get(destino)
+    }
+    res.set({ 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Type': 'image/webp' }).sendFile(destino)
+  } catch (e) { console.error('[miniatura]', nombre, e.message); if (!res.headersSent) next() }
+}
+
 export async function borrarArchivo(nombre) {
   if (!NOMBRE.test(nombre || '')) return
+  for (const w of ANCHOS) await fs.unlink(path.join(MINI, `${w}_${nombre}.webp`)).catch(() => {})
   await fs.unlink(path.join(DIR, nombre)).catch(() => {})
   const [[a]] = await pool.query(`SELECT drive_id FROM archivos WHERE nombre = ?`, [nombre])
   if (a?.drive_id) await borrarDeDrive(a.drive_id).catch(() => {})

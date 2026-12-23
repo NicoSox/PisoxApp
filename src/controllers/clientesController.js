@@ -149,9 +149,7 @@ export async function asignarTecnico(req, res) {
     const [[t]] = await pool.execute(`SELECT id FROM users WHERE id = ? AND activo = 1 AND rol IN ('tecnico', 'relevador')`, [id])
     if (!t) return res.status(400).json({ error: 'Elegí un técnico activo' })
   }
-  const [[antes]] = await pool.execute(`SELECT tecnico_id FROM clientes WHERE id = ?`, [c.cliente_id])
   await pool.execute(`UPDATE clientes SET tecnico_id = ?, tecnico_solo = ? WHERE id = ?`, [id, id && req.body.solo ? 1 : 0, c.cliente_id])
-  if (id && antes?.tecnico_id !== id) await notificar(id, 'Nuevo cliente asignado', `${c.nombre} ahora es tu cliente. Miralo en Más, Mis clientes.`, 'cliente', null).catch(() => {})
   res.json({ ok: true })
 }
 

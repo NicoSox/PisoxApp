@@ -6,7 +6,7 @@ import { optimizarSubida } from '../utils/archivos.js'
 import { rejectLargeUploads } from '../middlewares/security.js'
 import {
   listTrabajos, getMisTrabajos, getTrabajo, createTrabajo, updateTrabajo,
-  uploadFotoTrabajo, responderPresupuesto, agendarTrabajo,
+  uploadFotoTrabajo, responderPresupuesto, agendarTrabajo, cambiarTurnoTrabajo,
   solicitarReprogramacion, habilitarReprogramacion, getCertificado, presupuestoDelTrabajo, calificar, resumenMes,
 } from '../controllers/trabajosController.js'
 
@@ -27,6 +27,7 @@ r.post  ('/',                          requireAuth, admin, createTrabajo)
 r.put   ('/:id',                       requireAuth, staff, updateTrabajo)
 r.patch ('/:id/responder-presupuesto', requireAuth, responderPresupuesto)
 r.post  ('/:id/agendar',               requireAuth, agendarTrabajo)
+r.post  ('/:id/cambiar-turno',         requireAuth, cambiarTurnoTrabajo)
 r.patch ('/:id/reprogramar',           requireAuth, solicitarReprogramacion)
 r.patch ('/:id/habilitar-reprogramacion', requireAuth, admin, habilitarReprogramacion)
 

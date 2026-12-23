@@ -699,6 +699,48 @@ Cualquier duda escribinos por acá. ¡Gracias por elegirnos!`, 'Mensaje de Whats
       ) ${TABLAS}`)
     },
   },
+  {
+    id: '2026-12-telefono-equipo', descripcion: 'Teléfono de cada persona del equipo',
+    async correr(db, h) { await h.agregarColumna('users', 'telefono', 'VARCHAR(30) DEFAULT NULL') },
+  },
+  {
+    id: '2026-12-opiniones', descripcion: 'Encuestas a clientes, ranking y técnicos favoritos',
+    async correr(db) {
+      await db.query(`CREATE TABLE IF NOT EXISTS calificaciones (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        tipo VARCHAR(10) NOT NULL, ref_id INT UNSIGNED NOT NULL,
+        cliente_id INT UNSIGNED NOT NULL, tecnico_id INT UNSIGNED NULL,
+        puntaje TINYINT UNSIGNED NULL, comentario VARCHAR(500) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_calif (tipo, ref_id), KEY idx_calif_tec (tecnico_id), KEY idx_calif_cli (cliente_id)
+      ) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS clientes_favoritos (
+        cliente_id INT UNSIGNED NOT NULL, tecnico_id INT UNSIGNED NOT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (cliente_id, tecnico_id), KEY idx_fav_tec (tecnico_id)
+      ) ${TABLAS}`)
+      // Las estrellas que ya estaban puestas en los trabajos
+      await db.query(`INSERT IGNORE INTO calificaciones (tipo, ref_id, cliente_id, tecnico_id, puntaje, comentario)
+        SELECT 'trabajo', id, cliente_id, tecnico_id, puntaje, comentario_cliente FROM trabajos_cliente WHERE puntaje IS NOT NULL`)
+    },
+  },
+  {
+    id: '2026-12-reasignar', descripcion: 'Reasignar turnos cuando un técnico no puede ir',
+    async correr(db, h) {
+      await h.asegurarEnum('visitas_tecnicas', 'estado', ['reprogramar'])
+      await h.agregarColumna('visitas_tecnicas', 'reprogramar_desde', 'DATETIME NULL DEFAULT NULL')
+      await h.agregarColumna('trabajos_cliente', 'reprogramar_desde', 'DATETIME NULL DEFAULT NULL')
+      await h.agregarColumna('solicitudes_baja', 'horas_antes', 'DECIMAL(7,1) NULL DEFAULT NULL')
+      await h.agregarColumna('solicitudes_baja', 'a_tiempo', 'TINYINT(1) NOT NULL DEFAULT 1')
+      await h.agregarColumna('chats', 'trabajo_id', 'INT UNSIGNED NULL DEFAULT NULL')
+      // Llegada marcada sin señal de GPS: queda anotada como "sin verificar"
+      await db.query(`ALTER TABLE marcas_tecnico MODIFY lat DECIMAL(10,7) NULL, MODIFY lng DECIMAL(10,7) NULL`)
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES
+        ('aviso_baja_horas', '24', 'Con cuántas horas de anticipación avisa el técnico que no puede ir'),
+        ('reasignar_solo', '1', 'Si avisa a tiempo, reasignar sin esperar a administración'),
+        ('cambio_cliente_horas', '24', 'Hasta cuántas horas antes el cliente puede cambiar su turno')`)
+    },
+  },
 ]
 
 export async function correrMigraciones(pool) {
