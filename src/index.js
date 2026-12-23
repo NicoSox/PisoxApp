@@ -65,6 +65,12 @@ export async function start() {
     })
 
     console.log('[start] Servidor escuchando correctamente')
+    // Recordatorios del día anterior (cliente y técnico)
+    const { iniciarRecordatorios } = await import('./utils/recordatorios.js')
+    iniciarRecordatorios()
+    // Fotos y planos a Google Drive (si está conectado)
+    const { iniciarArchivos } = await import('./utils/archivos.js')
+    iniciarArchivos()
     return server
   } catch (err) {
     console.error('❌ Failed to start application:', err.message)

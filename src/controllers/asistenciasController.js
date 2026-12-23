@@ -1,4 +1,5 @@
 import pool from '../utils/db.js'
+import { ahora } from '../utils/agenda.js'
 
 // ── GET /api/asistencias?user_id=X&mes=YYYY-MM ───────────────────────────────
 // Admin/superadmin pueden consultar cualquier user_id
@@ -39,7 +40,7 @@ export async function getAsistencias(req, res) {
 
   // Contar días presentes hasta hoy dentro del mes (solo aplica a consulta de
   // un único usuario; si el admin pidió todo el equipo, se devuelve en 0)
-  const hoy       = new Date().toISOString().slice(0, 10)
+  const hoy       = ahora().fecha            // día de Tucumán: en UTC, desde las 21 h ya era mañana
   const diasHoy   = userId ? rows.filter(r => r.presente && r.fecha <= hoy).length : 0
   const diasTotal = userId ? rows.filter(r => r.presente).length : 0
 
@@ -83,6 +84,9 @@ export async function toggleAsistencia(req, res) {
   if (!fecha || !/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
     return res.status(400).json({ error: 'Fecha inválida (YYYY-MM-DD)' })
   }
+
+  if (user.rol === 'user') return res.status(403).json({ error: 'Sin permisos' })
+  if (fecha > ahora().fecha) return res.status(400).json({ error: 'Ese día todavía no llegó' })
 
   // Rol check
   let targetUserId = user.id

@@ -11,7 +11,7 @@ export const upload = multer({
     destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
     filename:    (_req,  file, cb) => {
       const ext = path.extname(file.originalname) || '.jpg'
-      cb(null, `tmp_${uuid().slice(0, 8)}${ext}`)
+      cb(null, `tmp_${uuid()}${ext}`)
     },
   }),
   fileFilter: (_req, file, cb) => {
@@ -29,7 +29,7 @@ export const uploadPlano = multer({
     destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
     filename:    (_req,  file, cb) => {
       const ext = path.extname(file.originalname) || (file.mimetype === 'application/pdf' ? '.pdf' : '.jpg')
-      cb(null, `plano_${uuid().slice(0, 8)}${ext}`)
+      cb(null, `plano_${uuid()}${ext}`)
     },
   }),
   fileFilter: (_req, file, cb) => {

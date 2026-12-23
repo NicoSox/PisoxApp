@@ -1,5 +1,6 @@
 import pool from '../utils/db.js'
 import { notificar } from '../services/pushService.js'
+import { respetarLista, calcularTotales } from '../utils/precios.js'
 
 // ── Helpers ───────────────────────────────────────────────────
 function parseJSON(val, fallback = []) {
@@ -27,6 +28,10 @@ export async function obtener(req, res) {
   const p = rows[0]
   p.mano_obra  = parseJSON(p.mano_obra)
   p.materiales = parseJSON(p.materiales)
+  // Si nació de un relevamiento, para poder abrir el informe del técnico
+  const [[tc]] = await pool.query('SELECT id, relevamiento_id FROM trabajos_cliente WHERE presupuesto_id = ? LIMIT 1', [p.id])
+  p.trabajo_id = tc?.id || null
+  p.relevamiento_id = tc?.relevamiento_id || null
   res.json(p)
 }
 
@@ -36,9 +41,12 @@ export async function crear(req, res) {
     fecha, cliente_nombre, cliente_telefono, cliente_domicilio,
     mano_obra, materiales, incluir_materiales,
     iva_porcentaje, solicitar_adelanto, porcentaje_adelanto,
-    subtotal_mano_obra, subtotal_materiales, total,
     notas, estado,
-  } = req.body
+  } = req.body   // los totales se calculan acá
+
+  const mo  = await respetarLista(req.user, mano_obra)
+  const mat = await respetarLista(req.user, materiales)
+  const tot = calcularTotales({ mano_obra: mo, materiales: mat, incluir_materiales, iva_porcentaje })
 
   // Número autoincremental
   const [[{ maxNum }]] = await pool.query('SELECT COALESCE(MAX(numero), 480) as maxNum FROM presupuestos')
@@ -57,15 +65,15 @@ export async function crear(req, res) {
       cliente_nombre || '',
       cliente_telefono || '',
       cliente_domicilio || '',
-      JSON.stringify(mano_obra || []),
-      JSON.stringify(materiales || []),
+      JSON.stringify(mo),
+      JSON.stringify(mat),
       incluir_materiales ? 1 : 0,
       iva_porcentaje || 0,
       solicitar_adelanto ? 1 : 0,
       porcentaje_adelanto || 50,
-      subtotal_mano_obra || 0,
-      subtotal_materiales || 0,
-      total || 0,
+      tot.subtotal_mano_obra,
+      tot.subtotal_materiales,
+      tot.total,
       notas || null,
       estado || 'borrador',
     ]
@@ -79,14 +87,20 @@ export async function actualizar(req, res) {
     fecha, cliente_nombre, cliente_telefono, cliente_domicilio,
     mano_obra, materiales, incluir_materiales,
     iva_porcentaje, solicitar_adelanto, porcentaje_adelanto,
-    subtotal_mano_obra, subtotal_materiales, total,
     notas, estado,
-  } = req.body
+  } = req.body   // los totales se calculan acá
 
   const [[previo]] = await pool.query(
-    `SELECT estado FROM presupuestos WHERE id = ?`, [req.params.id]
+    `SELECT estado, mano_obra, materiales FROM presupuestos WHERE id = ?`, [req.params.id]
   )
   if (!previo) return res.status(404).json({ error: 'No encontrado' })
+
+  const mo  = await respetarLista(req.user, mano_obra, previo.mano_obra)
+  const mat = await respetarLista(req.user, materiales, previo.materiales)
+  const tot = calcularTotales({ mano_obra: mo, materiales: mat, incluir_materiales, iva_porcentaje })
+  if (estado === 'enviado' && tot.total <= 0) {
+    return res.status(400).json({ error: 'Faltan precios: el total está en cero. Completalo antes de enviarlo.' })
+  }
 
   await pool.query(
     `UPDATE presupuestos SET
@@ -101,15 +115,15 @@ export async function actualizar(req, res) {
       cliente_nombre || '',
       cliente_telefono || '',
       cliente_domicilio || '',
-      JSON.stringify(mano_obra || []),
-      JSON.stringify(materiales || []),
+      JSON.stringify(mo),
+      JSON.stringify(mat),
       incluir_materiales ? 1 : 0,
       iva_porcentaje || 0,
       solicitar_adelanto ? 1 : 0,
       porcentaje_adelanto || 50,
-      subtotal_mano_obra || 0,
-      subtotal_materiales || 0,
-      total || 0,
+      tot.subtotal_mano_obra,
+      tot.subtotal_materiales,
+      tot.total,
       notas || null,
       estado || 'borrador',
       req.params.id,

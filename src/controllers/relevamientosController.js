@@ -1,6 +1,9 @@
 // src/controllers/relevamientosController.js
 import pool from '../utils/db.js'
+import { cerrar } from '../utils/agenda.js'
 import { notificarAdmins } from '../services/pushService.js'
+import { limpiarItems, leerLista, armarPresupuesto, calcularTotales, configPresupuesto } from '../utils/precios.js'
+import { minutosEstimados } from '../utils/duracion.js'
 
 const API_URL    = process.env.API_URL || ''
 const UPLOAD_DIR  = process.env.UPLOAD_DIR || 'uploads'
@@ -51,7 +54,8 @@ export async function listRelevamientos(req, res) {
   let sql = `SELECT r.*, v.fecha_solicitada, v.franja,
              u.nombre as tecnico_nombre,
              tt.nombre as tipo_trabajo, st.nombre as subtipo_trabajo,
-             p.nombre as propiedad_nombre, p.direccion
+             p.nombre as propiedad_nombre, p.direccion,
+             (SELECT tc.presupuesto_id FROM trabajos_cliente tc WHERE tc.relevamiento_id = r.id ORDER BY tc.id DESC LIMIT 1) as presupuesto_id
              FROM relevamientos r
              JOIN visitas_tecnicas v ON v.id = r.visita_id
              JOIN users u ON u.id = r.tecnico_id
@@ -70,7 +74,7 @@ export async function listRelevamientos(req, res) {
 
   sql += ' ORDER BY r.created_at DESC'
   const [rows] = await pool.execute(sql, params)
-  rows.forEach(r => { r.fotos_drive = safeParseFotos(r.fotos_drive) })
+  rows.forEach(r => { r.fotos_drive = safeParseFotos(r.fotos_drive); r.items = leerLista(r.items) })
   res.json(rows)
 }
 
@@ -85,7 +89,8 @@ export async function getRelevamiento(req, res) {
             e.nombre as entidad_nombre, COALESCE(hr.nombre, e.habitacion) as entidad_habitacion,
             e.foto_perfil_url as entidad_foto,
             hr.nombre as habitacion_nombre, v.habitacion_id as visita_habitacion_id,
-            v.tipo_trabajo_id as visita_tipo_trabajo_id, v.motivo as visita_motivo
+            v.tipo_trabajo_id as visita_tipo_trabajo_id, v.motivo as visita_motivo,
+            (SELECT tc.presupuesto_id FROM trabajos_cliente tc WHERE tc.relevamiento_id = r.id ORDER BY tc.id DESC LIMIT 1) as presupuesto_id
      FROM relevamientos r
      JOIN visitas_tecnicas v ON v.id = r.visita_id
      JOIN users u ON u.id = r.tecnico_id
@@ -100,15 +105,19 @@ export async function getRelevamiento(req, res) {
     [req.params.id]
   )
   if (!row) return res.status(404).json({ error: 'No encontrado' })
+  if (['tecnico', 'relevador'].includes(req.user.rol) && row.tecnico_id !== req.user.id) {
+    return res.status(404).json({ error: 'No encontrado' })
+  }
   row.fotos_drive = safeParseFotos(row.fotos_drive)
+  row.items = leerLista(row.items)
   res.json(row)
 }
 
 export async function createRelevamiento(req, res) {
   const {
     visita_id, entidad_id, habitacion_id, tipo_trabajo_id, subtipo_trabajo_id,
-    descripcion, herramientas, horas_estimadas,
-    materiales_notas, fotos_drive, notas_adicionales,
+    descripcion, herramientas,
+    materiales_notas, fotos_drive, notas_adicionales, items,
   } = req.body
 
   // El equipo (entidad) es opcional: un trabajo de pintura puede ser sobre
@@ -117,42 +126,43 @@ export async function createRelevamiento(req, res) {
   if (!visita_id || !descripcion) {
     return res.status(400).json({ error: 'visita_id y descripcion son requeridos' })
   }
+  const [[vis]] = await pool.execute(`SELECT tecnico_asignado_id FROM visitas_tecnicas WHERE id = ?`, [visita_id])
+  if (!vis) return res.status(404).json({ error: 'Visita no encontrada' })
+  if (['tecnico', 'relevador'].includes(req.user.rol) && vis.tecnico_asignado_id !== req.user.id) {
+    return res.status(403).json({ error: 'Esa visita no está asignada a vos' })
+  }
   const habitacionId = await habitacionDelRelevamiento(visita_id, entidad_id, habitacion_id)
+  // El tiempo lo define superadmin (tipos de trabajo y lista de precios)
+  const horas = (await minutosEstimados(limpiarItems(items), { tipoTrabajoId: tipo_trabajo_id, subtipoTrabajoId: subtipo_trabajo_id })) / 60
 
   const [r] = await pool.execute(
     `INSERT INTO relevamientos
      (visita_id, entidad_id, habitacion_id, tecnico_id, tipo_trabajo_id, subtipo_trabajo_id,
       descripcion, herramientas, horas_estimadas,
-      materiales_notas, fotos_drive, notas_adicionales)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      materiales_notas, fotos_drive, notas_adicionales, items)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       visita_id, entidad_id || null, habitacionId, req.user.id,
       tipo_trabajo_id || null, subtipo_trabajo_id || null,
       descripcion,
       herramientas || null,
-      horas_estimadas || 1,
+      horas,
       materiales_notas || null,
       fotos_drive ? normalizeFotosParaGuardar(fotos_drive) : null,
       notas_adicionales || null,
+      JSON.stringify(limpiarItems(items)),
     ]
   )
 
-  // Notificar a admins que hay un relevamiento nuevo
-  await notificarAdmins(
-    'Nuevo relevamiento cargado',
-    `El técnico ${req.user.nombre} cargó un relevamiento. Revisalo para presupuestar.`,
-    'visita',
-    visita_id
-  )
-
+  // Es un borrador: a administración se le avisa recién cuando lo envía
   res.status(201).json({ id: r.insertId, ok: true })
 }
 
 export async function updateRelevamiento(req, res) {
   const {
     tipo_trabajo_id, subtipo_trabajo_id, entidad_id, habitacion_id,
-    descripcion, herramientas, horas_estimadas,
-    materiales_notas, fotos_drive, notas_adicionales, estado,
+    descripcion, herramientas,
+    materiales_notas, fotos_drive, notas_adicionales, estado, items,
   } = req.body
 
   const [[rel]] = await pool.execute(
@@ -164,6 +174,13 @@ export async function updateRelevamiento(req, res) {
   if (['tecnico', 'relevador'].includes(req.user.rol) && rel.tecnico_id !== req.user.id) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
+  if (['tecnico', 'relevador'].includes(req.user.rol) && rel.estado === 'enviado') {
+    return res.status(400).json({ error: 'Ese relevamiento ya fue enviado' })
+  }
+  const itemsFinal = items === undefined ? limpiarItems(rel.items) : limpiarItems(items)
+  const horas = (await minutosEstimados(itemsFinal, {
+    tipoTrabajoId: tipo_trabajo_id || rel.tipo_trabajo_id, subtipoTrabajoId: subtipo_trabajo_id || rel.subtipo_trabajo_id,
+  })) / 60
 
   const entidadFinal = entidad_id === undefined ? rel.entidad_id : (entidad_id || null)
   const habitacionFinal = (entidad_id !== undefined || habitacion_id !== undefined)
@@ -175,7 +192,7 @@ export async function updateRelevamiento(req, res) {
      entidad_id=?, habitacion_id=?,
      tipo_trabajo_id=?, subtipo_trabajo_id=?,
      descripcion=?, herramientas=?, horas_estimadas=?,
-     materiales_notas=?, fotos_drive=?, notas_adicionales=?, estado=?
+     materiales_notas=?, fotos_drive=?, notas_adicionales=?, estado=?, items=?
      WHERE id=?`,
     [
       entidadFinal, habitacionFinal,
@@ -183,11 +200,12 @@ export async function updateRelevamiento(req, res) {
       subtipo_trabajo_id || rel.subtipo_trabajo_id,
       descripcion || rel.descripcion,
       herramientas || rel.herramientas,
-      horas_estimadas || rel.horas_estimadas,
+      horas,
       materiales_notas || rel.materiales_notas,
       fotos_drive ? normalizeFotosParaGuardar(fotos_drive) : rel.fotos_drive,
       notas_adicionales || rel.notas_adicionales,
       estado || rel.estado,
+      JSON.stringify(itemsFinal),
       // ARREGLO (dic 2026): faltaba el id del WHERE — el UPDATE fallaba
       // siempre ("Incorrect arguments") y nunca se podía guardar ni enviar
       // un relevamiento, así que tampoco se armaba el trabajo del cliente.
@@ -201,6 +219,7 @@ export async function updateRelevamiento(req, res) {
   // cliente ya vinculados, para que el admin solo tenga que completar los
   // precios en vez de tipear todo de nuevo a mano.
   if (estado === 'enviado' && rel.estado !== 'enviado') {
+    await cerrar('visita', rel.visita_id)
     await pool.execute(
       `UPDATE visitas_tecnicas SET estado='realizada' WHERE id=?`,
       [rel.visita_id]
@@ -214,7 +233,8 @@ export async function updateRelevamiento(req, res) {
       const [[ctx]] = await pool.execute(
         `SELECT v.propiedad_id, v.cliente_id, v.motivo,
                 p.nombre as propiedad_nombre, p.direccion,
-                c.telefono, cu.nombre as cliente_nombre
+                (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) AS cliente_final,
+                c.telefono, c.descuento_mo, c.adelanto, cu.nombre as cliente_nombre
          FROM visitas_tecnicas v
          JOIN propiedades p ON p.id = v.propiedad_id
          JOIN clientes c ON c.id = v.cliente_id
@@ -231,7 +251,7 @@ export async function updateRelevamiento(req, res) {
       }
 
       const descripcionFinal = descripcion || rel.descripcion
-      const horasFinal        = horas_estimadas || rel.horas_estimadas || 1
+      const horasFinal        = horas
 
       const [[{ maxNum }]] = await pool.query('SELECT COALESCE(MAX(numero), 480) as maxNum FROM presupuestos')
       const numero = maxNum + 1
@@ -241,19 +261,31 @@ export async function updateRelevamiento(req, res) {
       // del relevamiento. Esos datos se consultan aparte (a través del
       // relevamiento vinculado), como referencia de solo lectura al armar
       // el presupuesto, sin mezclarse con lo que el cliente termina viendo.
+      // Renglones con los precios de la lista de la empresa
+      const cfg = await configPresupuesto()
+      const armado = await armarPresupuesto(itemsFinal, { tipoTrabajoId, rubro: tipoTrabajoNombre, horas: horasFinal })
+      // Condiciones propias del cliente (profesionales): descuento y adelanto
+      const desc = Math.min(Number(ctx.descuento_mo) || 0, 100)
+      if (desc) armado.mano_obra.forEach(m => { m.precio_unitario = Math.round(m.precio_unitario * (100 - desc)) / 100 })
+      if (ctx.adelanto !== null) cfg.adelanto = Number(ctx.adelanto)
+      const conMateriales = armado.materiales.length ? 1 : 0
+      const tot = calcularTotales({ ...armado, incluir_materiales: conMateriales, iva_porcentaje: cfg.iva })
       const [presRes] = await pool.execute(
         `INSERT INTO presupuestos
           (numero, fecha, cliente_nombre, cliente_telefono, cliente_domicilio,
            mano_obra, materiales, incluir_materiales,
            iva_porcentaje, solicitar_adelanto, porcentaje_adelanto,
            subtotal_mano_obra, subtotal_materiales, total, notas, estado)
-         VALUES (?, CURDATE(), ?, ?, ?, ?, '[]', 0, 0, 0, 50, 0, 0, 0, NULL, 'borrador')`,
+         VALUES (?, CURDATE(), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'borrador')`,
         [
           numero,
           ctx.cliente_nombre,
           ctx.telefono || '',
-          `${ctx.propiedad_nombre} — ${ctx.direccion}`,
-          JSON.stringify([{ descripcion: tipoTrabajoNombre || 'Mano de obra', cantidad: horasFinal, precio_unitario: 0 }]),
+          `${ctx.cliente_final ? `Obra de ${ctx.cliente_final}: ` : ''}${ctx.propiedad_nombre} — ${ctx.direccion}`.slice(0, 255),
+          JSON.stringify(armado.mano_obra), JSON.stringify(armado.materiales), conMateriales,
+          cfg.iva, cfg.adelanto ? 1 : 0, cfg.adelanto || 50,
+          tot.subtotal_mano_obra, tot.subtotal_materiales, tot.total,
+          desc ? `Los precios de mano de obra ya incluyen un ${String(desc).replace('.', ',')}% de descuento.` : null,
         ]
       )
       const presupuestoId = presRes.insertId
@@ -280,7 +312,7 @@ export async function updateRelevamiento(req, res) {
 
       await notificarAdmins(
         'Relevamiento enviado',
-        `El técnico ${req.user.nombre} cargó el relevamiento de "${ctx.propiedad_nombre}". Ya generamos el borrador del presupuesto #${numero} — completá los precios y enviaselo al cliente.`,
+        `El técnico ${req.user.nombre} cargó el relevamiento de "${ctx.propiedad_nombre}". El presupuesto #${numero} ${armado.faltan ? `quedó armado, pero faltan ${armado.faltan} precio(s)` : 'ya quedó armado con los precios de la lista'}: revisalo y enviáselo al cliente.`,
         'visita',
         rel.visita_id
       )
@@ -296,6 +328,13 @@ export async function updateRelevamiento(req, res) {
   }
 
   res.json({ ok: true })
+}
+
+// POST /api/relevamientos/estimar { items, tipo_trabajo_id, subtipo_trabajo_id } → { minutos }
+export async function estimar(req, res) {
+  res.json({ minutos: await minutosEstimados(limpiarItems(req.body.items), {
+    tipoTrabajoId: Number(req.body.tipo_trabajo_id) || null, subtipoTrabajoId: Number(req.body.subtipo_trabajo_id) || null,
+  }) })
 }
 
 export async function deleteRelevamiento(req, res) {

@@ -1,6 +1,7 @@
 // src/controllers/scheduleMLController.js
 // Gestión de la rotación de técnicos en Mercado Libre
 import pool from '../utils/db.js'
+import { choquesConMeli } from '../utils/agenda.js'
 
 // GET /api/schedule-ml — lista todos los registros con info del técnico
 export async function listarSchedule(req, res) {
@@ -27,20 +28,29 @@ export async function crearSchedule(req, res) {
     return res.status(400).json({ error: 'tecnico_id es requerido' })
   }
 
+  // El admin (supervisor) arma la rotación solo con técnicos que superadmin
+  // habilitó para Meli; superadmin al asignar un día lo habilita.
+  if (req.user.rol !== 'superadmin') {
+    const [[tec]] = await pool.execute(`SELECT ml_habilitado FROM users WHERE id = ?`, [tecnico_id])
+    if (!tec?.ml_habilitado) {
+      return res.status(403).json({ error: 'Ese técnico no está habilitado para Mercado Libre. Lo habilita el admin general.' })
+    }
+  }
+
   const esPuntual = fecha != null && fecha !== ''
 
   if (esPuntual) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(fecha)) {
       return res.status(400).json({ error: 'Fecha inválida (YYYY-MM-DD)' })
     }
-    const [r] = await pool.execute(
-      `INSERT INTO schedule_mercadolibre (tecnico_id, semana_del_mes, dia_semana, fecha, es_bucle)
-       VALUES (?, NULL, NULL, ?, 0)
-       ON DUPLICATE KEY UPDATE activo = 1`,
-      [tecnico_id, fecha]
-    )
+    // La clave única no cubre los días puntuales: sin esto, tocar dos veces
+    // "Guardar" dejaba el mismo día cargado dos veces.
+    const [[ya]] = await pool.execute(`SELECT id FROM schedule_mercadolibre WHERE tecnico_id = ? AND fecha = ? AND es_bucle = 0 LIMIT 1`, [tecnico_id, fecha])
+    let id = ya?.id
+    if (ya) await pool.execute(`UPDATE schedule_mercadolibre SET activo = 1 WHERE id = ?`, [ya.id])
+    else [{ insertId: id }] = await pool.execute(`INSERT INTO schedule_mercadolibre (tecnico_id, semana_del_mes, dia_semana, fecha, es_bucle) VALUES (?, NULL, NULL, ?, 0)`, [tecnico_id, fecha])
     await pool.execute(`UPDATE users SET ml_habilitado = 1 WHERE id = ?`, [tecnico_id])
-    return res.status(201).json({ id: r.insertId || null, ok: true })
+    return res.status(201).json({ id: id || null, ok: true, choques: await choquesConMeli(tecnico_id, f => f === fecha) })
   }
 
   if (!semana_del_mes || !dia_semana) {
@@ -55,7 +65,8 @@ export async function crearSchedule(req, res) {
   // Apenas se le asigna el primer día, queda habilitado para ver la card de
   // ML y marcar presentismo — sin esto, no ve nada de Mercado Libre.
   await pool.execute(`UPDATE users SET ml_habilitado = 1 WHERE id = ?`, [tecnico_id])
-  res.status(201).json({ id: r.insertId || null, ok: true })
+  const suyo = (f) => { const [y, m, d] = f.split('-').map(Number); return getSemanaCiclo(y, m - 1, d) === Number(semana_del_mes) && new Date(Date.UTC(y, m - 1, d)).getUTCDay() === Number(dia_semana) }
+  res.status(201).json({ id: r.insertId || null, ok: true, choques: await choquesConMeli(tecnico_id, suyo) })
 }
 
 // DELETE /api/schedule-ml/:id
@@ -73,7 +84,7 @@ export async function eliminarSchedule(req, res) {
 const ANCLA_LUNES_MS = Date.UTC(2024, 0, 1) // 1/1/2024 es lunes
 const CICLO_SEMANAS  = 4
 
-function getSemanaCiclo(anio, mesIdx0, dia) {
+export function getSemanaCiclo(anio, mesIdx0, dia) {
   const d = Date.UTC(anio, mesIdx0, dia)
   const diffDias  = Math.floor((d - ANCLA_LUNES_MS) / 86400000)
   const semanaAbs = Math.floor(diffDias / 7)

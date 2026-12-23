@@ -4,6 +4,10 @@ const MAX_REQUESTS_PER_WINDOW = 120
 const requestBuckets = new Map()
 
 function getClientKey(req) {
+  // Con sesión, el límite es por usuario: detrás del proxy del hosting todos
+  // pueden llegar con la misma IP. Entrar o registrarse sigue siendo por IP.
+  const token = req.headers.authorization
+  if (token && !req.path.startsWith('/api/auth')) return `t:${token.slice(-40)}`
   return req.ip || req.connection?.remoteAddress || 'unknown'
 }
 
@@ -75,4 +79,4 @@ export function rejectLargeUploads(req, res, next) {
   }
 
   next()
-}
+}

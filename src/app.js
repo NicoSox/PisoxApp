@@ -31,6 +31,12 @@ import habitacionesRouter  from './routes/habitaciones.js'
 import lugaresRouter       from './routes/lugares.js'
 import planosRouter        from './routes/planos.js'
 import firmaSelloRouter    from './routes/firmaSello.js'
+import solicitudesBajaRouter from './routes/solicitudesBaja.js'
+import preciosRouter       from './routes/preciosRouter.js'
+import ubicacionRouter     from './routes/ubicacion.js'
+import driveRouter         from './routes/drive.js'
+import legalRouter         from './routes/legal.js'
+import { servirDeDrive }   from './utils/archivos.js'
 
 import { errorHandler }    from './middlewares/errorHandler.js'
 import { rejectLargeUploads, securityHeaders, simpleRateLimit } from './middlewares/security.js'
@@ -64,19 +70,23 @@ app.use(cors({
 
 if (DEBUG) app.use(morgan(process.env.NODE_ENV === 'production' ? 'combined' : 'dev'))
 app.use(securityHeaders)
-app.use(simpleRateLimit)
+// Las fotos no cuentan para el límite: una pantalla puede pedir muchas juntas
+app.use((req, res, next) => (req.method === 'GET' && req.path.startsWith(`/${UPLOAD_DIR}/`) ? next() : simpleRateLimit(req, res, next)))
 // 3 MB: la firma y el sello de los certificados viajan como imagen en el JSON
 app.use(express.json({ limit: '3mb' }))
 app.use(express.urlencoded({ extended: true, limit: '3mb' }))
 
 // Servir imágenes guardadas
-app.use(`/${UPLOAD_DIR}`, express.static(path.resolve(UPLOAD_DIR)))
+// Los nombres no se repiten, así que el teléfono puede guardarlos y no volver a bajarlos.
+// Lo que ya no está en el disco se trae de Google Drive.
+app.use(`/${UPLOAD_DIR}`, express.static(path.resolve(UPLOAD_DIR), { maxAge: '365d', immutable: true }), servirDeDrive)
 
 // ── Rutas públicas ────────────────────────────────────────────────────────────
 app.get('/', (_req, res) =>
   res.json({ ok: true, service: 'Pisox API' })
 )
 app.use('/api/auth', authRouter)
+app.use(legalRouter)        // /empresa y /privacidad
 
 // ── Rutas existentes (requieren auth) ────────────────────────────────────────
 app.use('/api/users',        requireAuth, usersRouter)
@@ -105,6 +115,12 @@ app.use('/api/habitaciones',  habitacionesRouter)
 app.use('/api/lugares',       lugaresRouter)
 app.use('/api/planos',        planosRouter)
 app.use('/api/firma-sello',   firmaSelloRouter)
+// El técnico pide no hacer una visita/trabajo; administración responde
+app.use('/api/solicitudes-baja', requireAuth, solicitudesBajaRouter)
+app.use('/api/precios',          requireAuth, preciosRouter)
+// GPS: posición de los técnicos, llegadas y mapa del día
+app.use('/api/drive',            driveRouter)
+app.use('/api/ubicacion',        requireAuth, ubicacionRouter)
 
 app.get('/api/health', (_req, res) =>
   res.json({ status: 'ok', ts: new Date().toISOString() })

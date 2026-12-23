@@ -12,6 +12,6 @@ r.get   ('/mes',               requireAuth, staff, getScheduleMes)
 r.get   ('/mi-estado',         requireAuth, getMiEstadoML)
 r.post  ('/',                  requireAuth, admin, crearSchedule)
 r.delete('/:id',                requireAuth, admin, eliminarSchedule)
-r.patch ('/habilitar/:tecnicoId', requireAuth, admin, setHabilitadoML)
+r.patch ('/habilitar/:tecnicoId', requireAuth, requireRole('superadmin'), setHabilitadoML)
 
 export default r

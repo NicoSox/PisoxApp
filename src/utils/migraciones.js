@@ -96,6 +96,33 @@ function crearHelpers(db) {
 // `unaVez: true` = relleno de datos que se anota y no se repite.
 const PASOS = [
   {
+    // Una base vieja o vacía: crea las tablas del sistema que falten. Los datos
+    // de ejemplo (rubros, provincias...) se cargan solo en las recién creadas.
+    id: '2026-12-tablas-base',
+    descripcion: 'Tablas base del sistema',
+    async correr(db, h) {
+      const { SQL } = await import('./initDb.js')
+      const nuevas = new Set()
+      const partes = SQL.split(';').map(x => x.replace(/^\s*--.*$/gm, '').trim()).filter(Boolean)
+      for (const st of partes) {
+        const crea = /^CREATE TABLE IF NOT EXISTS\s+`?(\w+)/i.exec(st), pone = /^INSERT INTO\s+`?(\w+)/i.exec(st)
+        if (crea) {
+          if (await h.tablaExiste(crea[1])) continue
+          await db.query(st)
+          nuevas.add(crea[1])
+        } else if (pone) {
+          if (nuevas.has(pone[1])) await db.query(st)
+        } else if (nuevas.size) {
+          await db.query(st).catch(e => console.warn('[migraciones] ⚠️  ', e.message))
+        }
+      }
+      if (nuevas.size) console.log(`[migraciones] Tablas creadas: ${[...nuevas].join(', ')}`)
+      const idLoc = await h.tipoId('localidades')
+      await h.agregarColumna('zonas', 'localidad_id', `${idLoc} DEFAULT NULL`)
+      await h.agregarColumna('propiedades', 'localidad_id', `${idLoc} DEFAULT NULL`)
+    },
+  },
+  {
     id: '2026-08-entidades',
     descripcion: 'Equipos por habitación (entidades)',
     async correr(db, h) {
@@ -307,6 +334,369 @@ const PASOS = [
       if (!(await h.indiceExiste('entidades', 'uq_entidades_qr_token'))) {
         await db.query(`ALTER TABLE entidades ADD UNIQUE KEY uq_entidades_qr_token (qr_token)`)
       }
+    },
+  },
+  {
+    // Qué recibe cada técnico/relevador lo decide administración: Mercado Libre
+    // (ml_habilitado, ya existía) y trabajos/visitas de clientes (esto). Por
+    // defecto 1 para que nadie deje de recibir lo que ya recibía.
+    id: '2026-12-users-recibe-clientes',
+    descripcion: 'Usuarios: si reciben visitas y trabajos de clientes',
+    async correr(db, h) {
+      await h.agregarColumna('users', 'recibe_clientes', 'TINYINT(1) NOT NULL DEFAULT 1')
+    },
+  },
+  {
+    // El técnico no decide qué hace: solo puede pedir que no lo tengan en
+    // cuenta para una visita o trabajo; administración acepta o rechaza.
+    id: '2026-12-solicitudes-baja',
+    descripcion: 'Pedidos del técnico para no hacer una visita o trabajo',
+    async correr(db, h) {
+      await db.query(`CREATE TABLE IF NOT EXISTS solicitudes_baja (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        tipo            ENUM('visita','trabajo') NOT NULL,
+        ref_id          INT UNSIGNED NOT NULL,
+        tecnico_id      INT UNSIGNED NOT NULL,
+        motivo          VARCHAR(255) NOT NULL,
+        estado          ENUM('pendiente','aceptada','rechazada') NOT NULL DEFAULT 'pendiente',
+        respuesta       VARCHAR(255) DEFAULT NULL,
+        respondido_por  INT UNSIGNED DEFAULT NULL,
+        respondido_at   DATETIME DEFAULT NULL,
+        created_at      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_sb_estado (estado),
+        KEY idx_sb_ref (tipo, ref_id),
+        KEY idx_sb_tecnico (tecnico_id)
+      ) ${TABLAS}`)
+    },
+  },
+  {
+    // En qué rubros trabaja cada técnico. Sin filas = hace de todo.
+    id: '2026-12-tecnico-especialidades',
+    descripcion: 'Especialidades (rubros) de cada técnico',
+    async correr(db, h) {
+      await db.query(`CREATE TABLE IF NOT EXISTS tecnico_especialidades (
+        tecnico_id      INT UNSIGNED NOT NULL,
+        tipo_trabajo_id INT UNSIGNED NOT NULL,
+        PRIMARY KEY (tecnico_id, tipo_trabajo_id),
+        KEY idx_te_tipo (tipo_trabajo_id)
+      ) ${TABLAS}`)
+    },
+  },
+  {
+    // Una persona puede relevar, ejecutar trabajos o las dos cosas. Por
+    // defecto 1: hasta ahora las visitas se repartían entre todos.
+    id: '2026-12-users-hace-relevamientos',
+    descripcion: 'Usuarios: si hacen relevamientos',
+    async correr(db, h) {
+      await h.agregarColumna('users', 'hace_relevamientos', 'TINYINT(1) NOT NULL DEFAULT 1')
+    },
+  },
+  {
+    id: '2026-12-lista-precios',
+    descripcion: 'Lista de precios de la empresa y detalle de los relevamientos',
+    async correr(db, h) {
+      await db.query(`CREATE TABLE IF NOT EXISTS lista_precios (
+        id              INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        clase           ENUM('mano_obra','material') NOT NULL DEFAULT 'mano_obra',
+        tipo_trabajo_id INT UNSIGNED DEFAULT NULL,
+        nombre          VARCHAR(150) NOT NULL,
+        unidad          VARCHAR(20)  NOT NULL DEFAULT 'unidad',
+        precio          DECIMAL(12,2) NOT NULL DEFAULT 0,
+        activo          TINYINT(1)   NOT NULL DEFAULT 1,
+        created_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at      DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        KEY idx_lp_tipo (tipo_trabajo_id)
+      ) ${TABLAS}`)
+      if (await h.tablaExiste('relevamientos')) await h.agregarColumna('relevamientos', 'items', 'LONGTEXT NULL DEFAULT NULL')
+      if (await h.tablaExiste('configuracion')) {
+        await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES
+          ('dias_relevamiento', '1,2,3,4,5', 'Días habilitados para relevamiento'),
+          ('presupuesto_iva', '0', 'IVA que se aplica a los presupuestos automáticos (%)'),
+          ('presupuesto_adelanto', '0', 'Adelanto que se pide en los presupuestos automáticos (%, 0 = no pedir)')`)
+      }
+    },
+  },
+  {
+    // Era un .sql que se corría a mano; la asignación automática ahora lo usa
+    id: '2026-12-ml-dia-puntual',
+    descripcion: 'Mercado Libre: días sueltos fuera de la rotación',
+    async correr(db, h) {
+      if (!(await h.tablaExiste('schedule_mercadolibre'))) return
+      await h.permitirNulo('schedule_mercadolibre', 'semana_del_mes')
+      await h.permitirNulo('schedule_mercadolibre', 'dia_semana')
+      await h.agregarColumna('schedule_mercadolibre', 'fecha', 'DATE NULL DEFAULT NULL')
+      await h.agregarColumna('schedule_mercadolibre', 'es_bucle', 'TINYINT(1) NOT NULL DEFAULT 1')
+    },
+  },
+  {
+    // Horario de trabajo, cuánto lleva cada cosa y bloques reales en la agenda
+    id: '2026-12-agenda-horarios',
+    descripcion: 'Agenda: horario de trabajo, duración de los trabajos y bloques ocupados',
+    async correr(db, h) {
+      await h.agregarColumna('tipos_trabajo', 'duracion_min', 'INT UNSIGNED NOT NULL DEFAULT 60')
+      await h.agregarColumna('subtipos_trabajo', 'duracion_min', 'INT UNSIGNED NULL DEFAULT NULL')
+      await h.agregarColumna('lista_precios', 'minutos', 'INT UNSIGNED NULL DEFAULT NULL')
+      for (const t of ['visitas_tecnicas', 'turnos_agendados']) {
+        await h.agregarColumna(t, 'hora', 'CHAR(5) NULL DEFAULT NULL', 'franja')
+        await h.agregarColumna(t, 'duracion_min', 'INT UNSIGNED NULL DEFAULT NULL', 'hora')
+      }
+      await db.query(`CREATE TABLE IF NOT EXISTS agenda_bloques (
+        id          INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        tecnico_id  INT UNSIGNED NOT NULL,
+        fecha       DATE NOT NULL,
+        desde       SMALLINT UNSIGNED NOT NULL,
+        hasta       SMALLINT UNSIGNED NOT NULL,
+        tipo        ENUM('visita','trabajo') NOT NULL,
+        ref_id      INT UNSIGNED NOT NULL,
+        KEY idx_ab_tecnico (tecnico_id, fecha),
+        KEY idx_ab_ref (tipo, ref_id)
+      ) ${TABLAS}`)
+      await h.agregarColumna('agenda_bloques', 'avisado', 'TINYINT(1) NOT NULL DEFAULT 0')
+      if (await h.tablaExiste('configuracion')) {
+        await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES
+          ('horario_manana_desde', '08:00', 'Mañana: desde'), ('horario_manana_hasta', '12:00', 'Mañana: hasta'),
+          ('horario_tarde_desde', '13:00', 'Tarde: desde'), ('horario_tarde_hasta', '17:00', 'Tarde: hasta'),
+          ('duracion_relevamiento', '60', 'Minutos que lleva un relevamiento'),
+          ('radio_llegada_metros', '150', 'A cuántos metros de la casa vale la llegada'),
+          ('seguimiento_tecnicos', '1', 'Ver la posición de los técnicos en horario de trabajo')`)
+      }
+    },
+  },
+  {
+    // Lo que ya estaba pedido o agendado de hoy en adelante pasa a ocupar lugar,
+    // para que no se encime nada nuevo. Una hora cada uno, en fila por franja.
+    id: '2026-12-agenda-relleno',
+    descripcion: 'Agenda: ocupar lo que ya estaba agendado',
+    unaVez: true,
+    async correr(db, h) {
+      if (!(await h.tablaExiste('visitas_tecnicas')) || !(await h.tablaExiste('turnos_agendados'))) return
+      const [rows] = await db.query(`
+        SELECT 'visita' AS tipo, id AS ref_id, tecnico_asignado_id AS tec, DATE_FORMAT(COALESCE(fecha_confirmada, fecha_solicitada), '%Y-%m-%d') AS fecha,
+               COALESCE(franja_confirmada, franja) AS franja, 60 AS dur FROM visitas_tecnicas
+        WHERE estado IN ('pendiente','confirmada') AND tecnico_asignado_id IS NOT NULL AND COALESCE(fecha_confirmada, fecha_solicitada) >= CURDATE()
+        UNION ALL
+        SELECT 'trabajo', ta.trabajo_id, ta.tecnico_id, DATE_FORMAT(ta.fecha, '%Y-%m-%d'), ta.franja, LEAST(GREATEST(ROUND(COALESCE(tc.horas_estimadas, 1) * 60), 60), 240)
+        FROM turnos_agendados ta JOIN trabajos_cliente tc ON tc.id = ta.trabajo_id
+        WHERE ta.estado IN ('agendado','en_curso') AND ta.fecha >= CURDATE()`)
+      const usado = {}
+      for (const r of rows) {
+        const k = `${r.tec}|${r.fecha}|${r.franja}`, ini = (r.franja === 'tarde' ? 780 : 480) + (usado[k] || 0)
+        usado[k] = (usado[k] || 0) + Number(r.dur)
+        await db.query(`INSERT INTO agenda_bloques (tecnico_id, fecha, desde, hasta, tipo, ref_id) VALUES (?, ?, ?, ?, ?, ?)`,
+          [r.tec, r.fecha, ini, Math.min(ini + Number(r.dur), 1439), r.tipo, r.ref_id])
+      }
+    },
+  },
+  {
+    id: '2026-12-mapa-gps',
+    descripcion: 'Mapa: límites de las zonas, ubicación de las casas y llegadas de los técnicos',
+    async correr(db, h) {
+      await h.agregarColumna('zonas', 'geo', 'LONGTEXT NULL DEFAULT NULL')
+      await h.agregarColumna('zonas', 'excluida', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await h.agregarColumna('propiedades', 'lat', 'DECIMAL(10,7) NULL DEFAULT NULL')
+      await h.agregarColumna('propiedades', 'lng', 'DECIMAL(10,7) NULL DEFAULT NULL')
+      await db.query(`CREATE TABLE IF NOT EXISTS ubicacion_tecnicos (
+        tecnico_id  INT UNSIGNED NOT NULL PRIMARY KEY,
+        lat DECIMAL(10,7) NOT NULL, lng DECIMAL(10,7) NOT NULL,
+        precision_m INT UNSIGNED DEFAULT NULL,
+        updated_at  DATETIME NOT NULL
+      ) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS marcas_tecnico (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        tipo ENUM('visita','trabajo') NOT NULL,
+        ref_id INT UNSIGNED NOT NULL,
+        tecnico_id INT UNSIGNED NOT NULL,
+        evento ENUM('llegada','salida') NOT NULL,
+        fecha DATE NOT NULL,
+        lat DECIMAL(10,7) NOT NULL, lng DECIMAL(10,7) NOT NULL,
+        precision_m INT UNSIGNED DEFAULT NULL,
+        distancia_m INT UNSIGNED DEFAULT NULL,
+        en_lugar TINYINT(1) DEFAULT NULL,
+        simulada TINYINT(1) NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_mt_ref (tipo, ref_id), KEY idx_mt_fecha (fecha)
+      ) ${TABLAS}`)
+    },
+  },
+  {
+    // Planos dibujados en la app (datos) además de los subidos como archivo.
+    // El cliente ve solo los que administración le da.
+    id: '2026-12-planos-dibujo',
+    descripcion: 'Planos: dibujados en la app y visibles cuando administración los da',
+    async correr(db, h) {
+      await h.permitirNulo('planos', 'archivo_url')
+      await h.agregarColumna('planos', 'datos', 'LONGTEXT NULL DEFAULT NULL')
+      await h.agregarColumna('planos', 'visible_cliente', 'TINYINT(1) NOT NULL DEFAULT 1')
+    },
+  },
+  {
+    // Clientes cargados por administración, con cuenta que se crea después
+    id: '2026-12-clientes-sin-cuenta',
+    descripcion: 'Clientes: alta desde administración y cuenta por WhatsApp',
+    async correr(db, h) {
+      await h.agregarColumna('clientes', 'sin_cuenta', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await h.agregarColumna('users', 'usuario', 'VARCHAR(60) NULL DEFAULT NULL', 'email')
+      await h.agregarColumna('users', 'debe_cambiar_clave', 'TINYINT(1) NOT NULL DEFAULT 0')
+      if (!(await h.indiceExiste('users', 'uq_users_usuario'))) await db.query(`ALTER TABLE users ADD UNIQUE KEY uq_users_usuario (usuario)`)
+      if (await h.tablaExiste('configuracion')) {
+        await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES (?, ?, ?), (?, ?, ?)`, [
+          'enlace_app_cliente', 'https://play.google.com/store/apps/details?id=com.nicosox.frontendcliente', 'Enlace para descargar la app de clientes',
+          'whatsapp_cuenta', `¡Hola {nombre}! 👋 Te damos la bienvenida a *Soluciones Pisox*.
+
+Ya tenés tu cuenta en nuestra app. Desde ahí podés pedir turnos, ver y aprobar presupuestos, seguir tus trabajos y tener a mano las garantías y los planos de tu casa.
+
+📲 Descargala acá:
+{enlace}
+
+👤 Usuario: {usuario}
+🔑 Contraseña: {clave}
+
+La contraseña es provisoria: la primera vez que entres te va a pedir que elijas una tuya.
+
+Cualquier duda escribinos por acá. ¡Gracias por elegirnos!`, 'Mensaje de WhatsApp al crear la cuenta de un cliente'])
+      }
+    },
+  },
+  {
+    // Clientes profesionales (diseñadoras, arquitectos, administradores...):
+    // nos contratan para trabajar en las casas de SUS clientes. Cada casa queda
+    // asentada para cuál de ellos es.
+    id: '2026-12-clientes-profesionales',
+    descripcion: 'Clientes profesionales con su propia cartera de clientes',
+    async correr(db, h) {
+      await h.agregarColumna('clientes', 'profesional', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await h.agregarColumna('clientes', 'rubro', 'VARCHAR(80) NULL DEFAULT NULL')
+      // Condiciones propias (las pone superadmin). NULL = las generales
+      await h.agregarColumna('clientes', 'descuento_mo', 'DECIMAL(5,2) NOT NULL DEFAULT 0')
+      await h.agregarColumna('clientes', 'adelanto', 'TINYINT UNSIGNED NULL DEFAULT NULL')
+      await h.agregarColumna('clientes', 'anticipacion_min', 'TINYINT UNSIGNED NULL DEFAULT NULL')
+      await h.agregarColumna('clientes', 'ver_precios', 'TINYINT(1) NOT NULL DEFAULT 1')
+      await db.query(`CREATE TABLE IF NOT EXISTS clientes_finales (
+        id             INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        profesional_id INT UNSIGNED NOT NULL,
+        nombre         VARCHAR(150) NOT NULL,
+        telefono       VARCHAR(30) DEFAULT NULL,
+        notas          VARCHAR(500) DEFAULT NULL,
+        activo         TINYINT(1) NOT NULL DEFAULT 1,
+        created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_cf_prof (profesional_id)
+      ) ${TABLAS}`)
+      await h.agregarColumna('propiedades', 'cliente_final_id', 'INT UNSIGNED NULL DEFAULT NULL')
+      if (!(await h.indiceExiste('propiedades', 'idx_prop_final'))) await db.query(`ALTER TABLE propiedades ADD KEY idx_prop_final (cliente_final_id)`)
+    },
+  },
+  {
+    id: '2026-12-calificaciones',
+    descripcion: 'Trabajos: calificación del cliente',
+    async correr(db, h) {
+      await h.agregarColumna('trabajos_cliente', 'puntaje', 'TINYINT UNSIGNED NULL DEFAULT NULL')
+      await h.agregarColumna('trabajos_cliente', 'comentario_cliente', 'VARCHAR(500) NULL DEFAULT NULL')
+    },
+  },
+  {
+    id: '2026-12-archivos-drive',
+    descripcion: 'Archivos: registro de fotos y planos, y conexión con Google Drive',
+    async correr(db) {
+      await db.query(`CREATE TABLE IF NOT EXISTS archivos (
+        nombre     VARCHAR(120) NOT NULL PRIMARY KEY,
+        mime       VARCHAR(60) NOT NULL,
+        bytes      INT UNSIGNED NOT NULL DEFAULT 0,
+        drive_id   VARCHAR(120) DEFAULT NULL,
+        carpeta    VARCHAR(80) DEFAULT NULL,
+        perdido    TINYINT(1) NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        subido_at  DATETIME DEFAULT NULL,
+        KEY idx_arch_drive (drive_id)
+      ) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS drive_carpetas (
+        clave    VARCHAR(80) NOT NULL PRIMARY KEY,
+        drive_id VARCHAR(120) NOT NULL,
+        nombre   VARCHAR(120) NOT NULL
+      ) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS secretos (
+        clave VARCHAR(60) NOT NULL PRIMARY KEY,
+        valor TEXT NOT NULL,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      ) ${TABLAS}`)
+    },
+  },
+  {
+    id: '2026-12-agenda-inteligente',
+    descripcion: 'Agenda: 8 horas por día, viajes, feriados y zona donde vive cada técnico',
+    async correr(db, h) {
+      await h.agregarColumna('users', 'zona_base_id', 'INT UNSIGNED NULL DEFAULT NULL')
+      await h.agregarColumna('agenda_bloques', 'demora_avisada', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await db.query(`CREATE TABLE IF NOT EXISTS feriados (
+        fecha      DATE NOT NULL PRIMARY KEY,
+        nombre     VARCHAR(80) NOT NULL,
+        se_trabaja TINYINT(1) NOT NULL DEFAULT 0,
+        propio     TINYINT(1) NOT NULL DEFAULT 0
+      ) ${TABLAS}`)
+      const { asegurarFeriados } = await import('./feriados.js')
+      await asegurarFeriados(db)
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES
+        ('horas_max_dia', '8', 'Horas máximas de trabajo por día y técnico (sin contar Mercado Libre)'),
+        ('considerar_viajes', '1', 'Dejar tiempo para ir de una casa a otra'),
+        ('velocidad_kmh', '25', 'Velocidad promedio en la ciudad'),
+        ('trafico_pico', '40', 'Cuánto más se tarda en hora pico (%)'),
+        ('horas_pico', '07:00-09:00, 12:00-14:00, 17:00-20:30', 'Horas pico'),
+        ('margen_viaje', '10', 'Minutos de más en cada viaje (estacionar, imprevistos)')`)
+    },
+  },
+  {
+    id: '2026-12-tecnico-del-cliente',
+    descripcion: 'Clientes: técnico asignado a mano por administración',
+    async correr(_db, h) {
+      await h.agregarColumna('clientes', 'tecnico_id', 'INT UNSIGNED NULL DEFAULT NULL')
+      await h.agregarColumna('clientes', 'tecnico_solo', 'TINYINT(1) NOT NULL DEFAULT 0')
+    },
+  },
+  {
+    id: '2026-12-avisos',
+    descripcion: 'Avisos con sonido propio y trabajos largos a primera hora',
+    async correr(db, h) {
+      await h.agregarColumna('users', 'push_canales', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES
+        ('trabajo_largo_horas', '3', 'Desde cuántas horas un trabajo se considera largo (una instalación)'),
+        ('trabajo_largo_tope', '60', 'Los largos arrancan a más tardar estos minutos después de empezar la mañana o la tarde')`)
+    },
+  },
+  {
+    id: '2026-12-salidas',
+    descripcion: 'Aviso de salida y "Estoy yendo" de los técnicos',
+    async correr(db) {
+      await db.query(`CREATE TABLE IF NOT EXISTS viajes_tecnico (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        tecnico_id INT UNSIGNED NOT NULL,
+        tipo ENUM('visita','trabajo') NOT NULL,
+        ref_id INT UNSIGNED NOT NULL,
+        fecha DATE NOT NULL,
+        estado ENUM('avisado','yendo','llego') NOT NULL DEFAULT 'avisado',
+        aviso_min SMALLINT NULL, salir_min SMALLINT NULL, yendo_min SMALLINT NULL,
+        pos_min SMALLINT NULL, progreso_min SMALLINT NULL, cerca_min SMALLINT NULL,
+        dist_m INT UNSIGNED NULL, min_dist_m INT UNSIGNED NULL,
+        pregunta_min SMALLINT NULL, motivo VARCHAR(20) NULL, motivo_texto VARCHAR(200) NULL,
+        admin_avisado TINYINT(1) NOT NULL DEFAULT 0, tarde_avisado TINYINT(1) NOT NULL DEFAULT 0,
+        cliente_avisado TINYINT(1) NOT NULL DEFAULT 0, llego_avisado TINYINT(1) NOT NULL DEFAULT 0,
+        UNIQUE KEY uq_viaje (tecnico_id, tipo, ref_id, fecha),
+        KEY idx_viaje_fecha (fecha, estado)
+      ) ${TABLAS}`)
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES
+        ('avisar_salida', '1', 'Avisar al técnico a qué hora salir y preguntar si no va'),
+        ('llegar_antes', '10', 'Con cuántos minutos de sobra tiene que salir')`)
+    },
+  },
+  {
+    id: '2026-12-notas-dia', descripcion: 'Notas del técnico en cada día del calendario',
+    async correr(db) {
+      await db.query(`CREATE TABLE IF NOT EXISTS notas_dia (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        user_id INT NOT NULL, fecha DATE NOT NULL,
+        tipo VARCHAR(10) NULL, ref_id INT NULL,
+        texto VARCHAR(1000) NOT NULL, hecha TINYINT(1) NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_nota_dia (user_id, fecha)
+      ) ${TABLAS}`)
     },
   },
 ]

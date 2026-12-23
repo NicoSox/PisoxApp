@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs'
 import pool from '../utils/db.js'
+import { especialidadesDe, guardarEspecialidades } from '../utils/especialidades.js'
 
 const PASSWORD_REGEX = /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/
 const ALLOWED_ROLES = ['tecnico', 'relevador', 'admin', 'user', 'superadmin']
@@ -41,6 +42,8 @@ function mapUser(row) {
     rol: row.rol,
     activo: row.activo,
     ml_habilitado: !!row.ml_habilitado,
+    recibe_clientes: row.recibe_clientes === undefined ? true : !!row.recibe_clientes,
+    hace_relevamientos: row.hace_relevamientos === undefined ? true : !!row.hace_relevamientos,
     created_at: row.created_at,
     updated_at: row.updated_at,
     last_login_at: row.last_login_at,
@@ -49,12 +52,13 @@ function mapUser(row) {
 
 export async function listUsers(req, res) {
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, ml_habilitado, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
      FROM users
      ORDER BY created_at DESC`
   )
 
-  res.json(rows.map(mapUser))
+  const esp = await especialidadesDe(rows.filter(r => ['tecnico', 'relevador'].includes(r.rol)).map(r => r.id))
+  res.json(rows.map(r => ({ ...mapUser(r), especialidades: esp[r.id] || [] })))
 }
 
 export async function createUser(req, res) {
@@ -82,26 +86,37 @@ export async function createUser(req, res) {
     return res.status(409).json({ error: 'Ese email ya está registrado' })
   }
 
+  // Qué trabajos recibe (solo técnicos/relevadores; lo decide superadmin)
+  const esEquipo = ['tecnico', 'relevador'].includes(rol)
+  const configura      = esEquipo && req.user.rol === 'superadmin'   // el admin común no lo elige
+  const mlHabilitado   = configura && req.body.ml_habilitado ? 1 : 0
+  const recibeClientes = configura && req.body.recibe_clientes !== undefined ? (req.body.recibe_clientes ? 1 : 0) : 1
+  const haceRelev      = configura && req.body.hace_relevamientos !== undefined ? (req.body.hace_relevamientos ? 1 : 0) : 1
+
   const passwordHash = await bcrypt.hash(password, 10)
   const [result] = await pool.execute(
-    `INSERT INTO users (nombre, email, password_hash, rol, activo)
-     VALUES (?, ?, ?, ?, ?)`,
-    [nombre, email, passwordHash, rol, activo]
+    `INSERT INTO users (nombre, email, password_hash, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [nombre, email, passwordHash, rol, activo, mlHabilitado, recibeClientes, haceRelev]
   )
 
   // Una cuenta de cliente necesita su ficha en "clientes" (lugares, trabajos)
   if (rol === 'user') {
     await pool.execute(`INSERT IGNORE INTO clientes (user_id) VALUES (?)`, [result.insertId])
   }
+  let especialidades = []
+  if (configura && Array.isArray(req.body.especialidades)) {
+    especialidades = await guardarEspecialidades(result.insertId, req.body.especialidades)
+  }
 
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
      FROM users
      WHERE id = ?`,
     [result.insertId]
   )
 
-  res.status(201).json(mapUser(rows[0]))
+  res.status(201).json({ ...mapUser(rows[0]), especialidades })
 }
 
 export async function updateUser(req, res) {
@@ -164,7 +179,7 @@ export async function updateUser(req, res) {
   }
 
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, rol, activo, ml_habilitado, recibe_clientes, hace_relevamientos, created_at, updated_at, last_login_at
      FROM users
      WHERE id = ?`,
     [id]
@@ -189,4 +204,24 @@ export async function deleteUser(req, res) {
 
   await pool.execute('DELETE FROM users WHERE id = ?', [id])
   res.json({ ok: true })
+}
+
+// PATCH /api/users/:id/trabajos  { ml_habilitado?, recibe_clientes?, hace_relevamientos?, especialidades? }
+// Solo superadmin (configura la empresa) decide qué recibe cada técnico/relevador: Mercado Libre
+// y/o visitas y trabajos de clientes. El técnico no lo puede cambiar.
+export async function setTrabajosUsuario(req, res) {
+  const id = Number(req.params.id)
+  const [[u]] = await pool.execute('SELECT id, rol, ml_habilitado, recibe_clientes, hace_relevamientos FROM users WHERE id = ?', [id])
+  if (!u) return res.status(404).json({ error: 'Usuario no encontrado' })
+  if (!['tecnico', 'relevador'].includes(u.rol)) {
+    return res.status(400).json({ error: 'Solo se configura para técnicos y relevadores' })
+  }
+  const ml = req.body.ml_habilitado === undefined ? u.ml_habilitado : (req.body.ml_habilitado ? 1 : 0)
+  const cl = req.body.recibe_clientes === undefined ? u.recibe_clientes : (req.body.recibe_clientes ? 1 : 0)
+  const re = req.body.hace_relevamientos === undefined ? u.hace_relevamientos : (req.body.hace_relevamientos ? 1 : 0)
+  await pool.execute('UPDATE users SET ml_habilitado = ?, recibe_clientes = ?, hace_relevamientos = ? WHERE id = ?', [ml, cl, re, id])
+  const especialidades = Array.isArray(req.body.especialidades)
+    ? await guardarEspecialidades(id, req.body.especialidades)
+    : ((await especialidadesDe([id]))[id] || [])
+  res.json({ id, ml_habilitado: !!ml, recibe_clientes: !!cl, hace_relevamientos: !!re, especialidades })
 }

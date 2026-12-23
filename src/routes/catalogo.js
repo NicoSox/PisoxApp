@@ -3,7 +3,8 @@ import { Router } from 'express'
 import { requireAuth, requireRole } from '../middlewares/auth.js'
 import {
   listProvincias, createProvincia, updateProvincia,
-  listLocalidades, createLocalidad,
+  listLocalidades, createLocalidad, updateLocalidad, deleteLocalidad, deleteProvincia,
+  verificarCobertura, buscarEnMapa, barriosDeCiudad, crearVariasZonas,
   listZonas, listCobertura, createZona, updateZona, deleteZona,
   listTiposTrabajo, createTipoTrabajo, updateTipoTrabajo, deleteTipoTrabajo,
   createSubtipo, updateSubtipo, deleteSubtipo,
@@ -11,7 +12,8 @@ import {
 } from '../controllers/catalogoController.js'
 
 const r = Router()
-const admin = requireRole('admin','superadmin')
+// Lo que hace a la empresa (zonas, provincias, rubros) lo configura solo
+// superadmin; el admin es supervisor y trabaja dentro de esos límites.
 const super_ = requireRole('superadmin')
 
 // Provincias
@@ -23,11 +25,21 @@ r.put   ('/provincias/:id',      requireAuth, super_, updateProvincia)
 r.get   ('/localidades',         requireAuth, listLocalidades)
 r.post  ('/localidades',         requireAuth, super_, createLocalidad)
 
+r.put   ('/localidades/:id',     requireAuth, super_, updateLocalidad)
+r.delete('/localidades/:id',     requireAuth, super_, deleteLocalidad)
+r.delete('/provincias/:id',      requireAuth, super_, deleteProvincia)
+
+// Mapa: límites reales (OpenStreetMap) y ¿llegamos a este punto?
+r.get   ('/cobertura/verificar', requireAuth, verificarCobertura)
+r.get   ('/mapa/buscar',         requireAuth, super_, buscarEnMapa)
+r.get   ('/mapa/barrios',        requireAuth, super_, barriosDeCiudad)
+
 // Zonas
+r.post  ('/zonas/varias',        requireAuth, super_, crearVariasZonas)
 r.get   ('/zonas',               requireAuth, listZonas)
 r.get   ('/cobertura',           requireAuth, listCobertura)
-r.post  ('/zonas',               requireAuth, admin, createZona)
-r.put   ('/zonas/:id',           requireAuth, admin, updateZona)
+r.post  ('/zonas',               requireAuth, super_, createZona)
+r.put   ('/zonas/:id',           requireAuth, super_, updateZona)
 r.delete('/zonas/:id',           requireAuth, super_, deleteZona)
 
 // Tipos de trabajo
@@ -43,6 +55,6 @@ r.delete('/subtipos/:id',        requireAuth, super_, deleteSubtipo)
 
 // Técnico → Zonas
 r.get   ('/tecnico-zonas/:tecnicoId',  requireAuth, getTecnicoZonas)
-r.put   ('/tecnico-zonas/:tecnicoId',  requireAuth, admin, setTecnicoZonas)
+r.put   ('/tecnico-zonas/:tecnicoId',  requireAuth, super_, setTecnicoZonas)
 
 export default r

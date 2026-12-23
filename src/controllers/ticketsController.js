@@ -1,5 +1,6 @@
+import path from 'path'
 import pool from '../utils/db.js'
-import fs   from 'fs/promises'
+import { borrarArchivo } from '../utils/archivos.js'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -59,14 +60,7 @@ async function getComentarios(ticketId) {
 // Elimina el archivo de imagen del disco de forma segura
 async function deleteImageFile(imagenPath) {
   if (!imagenPath) return
-  try {
-    const local = imagenPath.replace(/^\//, '')
-    await fs.unlink(local)
-    if (process.env.DEBUG === 'true') console.log(`[IMG] Eliminada: ${local}`)
-  } catch (e) {
-    // Si no existe, no es error crítico
-    if (e.code !== 'ENOENT' && process.env.DEBUG === 'true') console.warn('[IMG] No se pudo eliminar:', e.message)
-  }
+  await borrarArchivo(path.basename(imagenPath)).catch(() => {})
 }
 
 // ── GET /api/tickets ──────────────────────────────────────────────────────────

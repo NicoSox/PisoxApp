@@ -22,20 +22,21 @@ const TRABAJO_JOINS = `
 
 // GET /api/lugares/resumen — inicio de la app del cliente
 export async function resumenCliente(req, res) {
-  const [[cli]] = await pool.execute(`SELECT id FROM clientes WHERE user_id = ?`, [req.user.id])
+  const [[cli]] = await pool.execute(`SELECT id, profesional FROM clientes WHERE user_id = ?`, [req.user.id])
   if (!cli) {
     return res.json({ lugares: [], totales: { lugares: 0, en_curso: 0, garantias_vigentes: 0, por_vencer: 0, presupuestos: 0 }, proximas_visitas: [], atencion: [] })
   }
 
   const [lugares] = await pool.execute(
-    `SELECT p.id, p.nombre, p.tipo, p.principal, p.direccion, p.foto_portada_url, p.zona_id,
+    `SELECT p.id, p.nombre, p.tipo, p.principal, p.direccion, p.foto_portada_url, p.zona_id, p.cliente_final_id,
+            (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) AS cliente_final,
             z.nombre AS zona, l.nombre AS localidad,
             (SELECT COUNT(*) FROM habitaciones h WHERE h.propiedad_id = p.id AND h.activo = 1) AS habitaciones,
             (SELECT COUNT(*) FROM trabajos_cliente tc WHERE tc.propiedad_id = p.id
                AND tc.estado IN ('presupuestando','presupuestado','aprobado','agendado','en_curso','reprogramar')) AS en_curso,
             (SELECT COUNT(*) FROM trabajos_cliente tc WHERE tc.propiedad_id = p.id AND tc.estado = 'completado'
                AND tc.garantia_hasta >= CURDATE()) AS garantias_vigentes,
-            (SELECT COUNT(*) FROM planos pl WHERE pl.propiedad_id = p.id AND pl.activo = 1) AS planos
+            (SELECT COUNT(*) FROM planos pl WHERE pl.propiedad_id = p.id AND pl.activo = 1 AND pl.visible_cliente = 1) AS planos
      FROM propiedades p
      LEFT JOIN zonas z ON z.id = p.zona_id
      LEFT JOIN localidades l ON l.id = p.localidad_id
@@ -52,7 +53,7 @@ export async function resumenCliente(req, res) {
   trabajos.forEach(prepararTrabajo)
 
   const [visitas] = await pool.execute(
-    `SELECT v.id, v.propiedad_id, v.fecha_solicitada, v.franja, v.fecha_confirmada,
+    `SELECT v.id, v.propiedad_id, v.fecha_solicitada, v.franja, v.hora, v.fecha_confirmada,
             v.franja_confirmada, v.estado, v.motivo, v.tecnico_asignado_id,
             p.nombre AS propiedad_nombre, h.nombre AS habitacion_nombre,
             tt.nombre AS tipo_trabajo, tt.icono, t.nombre AS tecnico_nombre
@@ -74,6 +75,7 @@ export async function resumenCliente(req, res) {
     .slice(0, 10)
 
   res.json({
+    profesional: !!cli.profesional,
     lugares,
     totales: {
       lugares: lugares.length,
@@ -129,17 +131,17 @@ export async function panoramaLugar(req, res) {
   )
 
   const [planos] = await pool.execute(
-    `SELECT pl.id, pl.titulo, pl.tipo, pl.archivo_url, pl.es_pdf, pl.notas, pl.created_at,
+    `SELECT pl.id, pl.titulo, pl.tipo, pl.archivo_url, pl.es_pdf, pl.datos IS NOT NULL AS dibujado, pl.notas, pl.created_at,
             pl.habitacion_id, h.nombre AS habitacion_nombre, pl.trabajo_id
      FROM planos pl
      LEFT JOIN habitaciones h ON h.id = pl.habitacion_id
-     WHERE pl.propiedad_id = ? AND pl.activo = 1
+     WHERE pl.propiedad_id = ? AND pl.activo = 1 AND pl.visible_cliente = 1
      ORDER BY pl.created_at DESC`,
     [prop.id]
   )
 
   const [visitas] = await pool.execute(
-    `SELECT v.id, v.fecha_solicitada, v.franja, v.fecha_confirmada, v.franja_confirmada,
+    `SELECT v.id, v.fecha_solicitada, v.franja, v.hora, v.fecha_confirmada, v.franja_confirmada,
             v.estado, v.motivo, v.notas_cliente, v.tecnico_asignado_id,
             h.nombre AS habitacion_nombre, tt.nombre AS tipo_trabajo, tt.icono,
             t.nombre AS tecnico_nombre
@@ -173,7 +175,8 @@ export async function panoramaLugar(req, res) {
     propiedad: {
       id: prop.id, nombre: prop.nombre, tipo: prop.tipo, direccion: prop.direccion,
       referencia: prop.referencia, foto_portada_url: prop.foto_portada_url,
-      zona_id: prop.zona_id, localidad_id: prop.localidad_id, principal: prop.principal ? 1 : 0,
+      zona_id: prop.zona_id, localidad_id: prop.localidad_id, cliente_final_id: prop.cliente_final_id, principal: prop.principal ? 1 : 0,
+      lat: prop.lat == null ? null : Number(prop.lat), lng: prop.lng == null ? null : Number(prop.lng),
       zona: ubicacion?.zona || null, localidad: ubicacion?.localidad || null,
     },
     habitaciones,
@@ -236,9 +239,9 @@ export async function categoriaLugar(req, res) {
   let planos = []
   if (esElectrico) {
     const [rows] = await pool.execute(
-      `SELECT pl.id, pl.titulo, pl.archivo_url, pl.es_pdf, pl.created_at, h.nombre AS habitacion_nombre
+      `SELECT pl.id, pl.titulo, pl.archivo_url, pl.es_pdf, pl.datos IS NOT NULL AS dibujado, pl.created_at, h.nombre AS habitacion_nombre
        FROM planos pl LEFT JOIN habitaciones h ON h.id = pl.habitacion_id
-       WHERE pl.propiedad_id = ? AND pl.activo = 1 AND pl.tipo = 'electrico'
+       WHERE pl.propiedad_id = ? AND pl.activo = 1 AND pl.visible_cliente = 1 AND pl.tipo = 'electrico'
        ORDER BY pl.created_at DESC`,
       [prop.id]
     )

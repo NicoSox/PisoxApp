@@ -9,6 +9,7 @@ import fs   from 'fs/promises'
 import path from 'path'
 import { v4 as uuid }   from 'uuid'
 import sharp            from 'sharp'
+import { registrar }    from '../utils/archivos.js'
 import Tesseract        from 'tesseract.js'
 
 const UPLOAD_DIR = process.env.UPLOAD_DIR || 'uploads'
@@ -37,12 +38,15 @@ async function scaleIfNeeded(inputPath) {
 
 // ── 2. Guardar imagen optimizada para cards ───────────────────────────────────
 async function saveOptimized(inputPath, prefix = 'ticket') {
-  const filename = `${prefix}_${uuid().slice(0, 8)}.jpg`
+  const filename = `${prefix}_${uuid()}.webp`
   const outPath  = path.join(UPLOAD_DIR, filename)
   await sharp(inputPath)
-    .resize({ width: 480, height: 320, fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality: 85 })
+    // Antes quedaba en 480 px y no se podía leer al abrirla
+    .rotate()
+    .resize({ width: 1600, height: 1600, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 82 })
     .toFile(outPath)
+  await registrar(filename).catch(() => {})
   return `/${UPLOAD_DIR}/${filename}`
 }
 

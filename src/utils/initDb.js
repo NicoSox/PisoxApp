@@ -6,7 +6,7 @@
 import 'dotenv/config'
 import pool from './db.js'
 
-const SQL = `
+export const SQL = `
 CREATE TABLE IF NOT EXISTS tickets (
   id            INT UNSIGNED      NOT NULL AUTO_INCREMENT,
   codigo        VARCHAR(50)       NOT NULL,
@@ -599,4 +599,6 @@ async function init() {
   }
 }
 
-init()
+// Solo si se corre a mano (node src/utils/initDb.js). Al arrancar el servidor,
+// migraciones.js usa este SQL para crear lo que falte.
+if (/initDb\.js$/.test(process.argv[1] || '')) init()

@@ -20,11 +20,23 @@ function validatePassword(password) {
   return null
 }
 
+// Usuario = teléfono: se puede escribir con espacios, guiones, 0 o +54 adelante
+export function comoUsuario(v) {
+  const t = String(v || '').trim().toLowerCase()
+  if (!/^[\d\s()+.-]+$/.test(t)) return t
+  const n = t.replace(/\D/g, '').replace(/^(00)?54/, '').replace(/^9(?=\d{10}(\d{2})?$)/, '').replace(/^0/, '')
+  // 381 15 5551234 → 3815551234
+  return n.length === 12 ? n.replace(/^(\d{2,4}?)15(\d{6,8})$/, '$1$2') : n
+}
+
 function buildUserResponse(user) {
   return {
     id: user.id,
     nombre: user.nombre,
-    email: user.email,
+    // Los clientes con cuenta creada por administración pueden entrar sin mail
+    email: String(user.email || '').endsWith('@sin-cuenta.pisox') ? '' : user.email,
+    usuario: user.usuario || null,
+    debe_cambiar_clave: !!user.debe_cambiar_clave,
     rol: user.rol,
     activo: user.activo,
     created_at: user.created_at,
@@ -136,11 +148,12 @@ export async function login(req, res) {
   if (!password) return res.status(400).json({ error: 'La contraseña es obligatoria' })
 
   const [rows] = await pool.execute(
-    `SELECT id, nombre, email, rol, activo, password_hash, created_at, updated_at, last_login_at
+    `SELECT id, nombre, email, usuario, debe_cambiar_clave, rol, activo, password_hash, created_at, updated_at, last_login_at
      FROM users
-     WHERE email = ?
+     WHERE email = ? OR usuario = ?
+     ORDER BY (email = ?) DESC
      LIMIT 1`,
-    [email]
+    [email, comoUsuario(email), email]
   )
 
   if (!rows.length) {
@@ -166,6 +179,18 @@ export async function login(req, res) {
   })
 }
 
+// POST /api/auth/cambiar-clave { actual, nueva }
+export async function cambiarClave(req, res) {
+  const nueva = String(req.body.nueva || '')
+  const error = validatePassword(nueva)
+  if (error) return res.status(400).json({ error })
+  const [[u]] = await pool.execute('SELECT password_hash FROM users WHERE id = ?', [req.user.id])
+  if (!(await bcrypt.compare(String(req.body.actual || ''), u.password_hash))) return res.status(400).json({ error: 'La contraseña actual no es esa' })
+  if (await bcrypt.compare(nueva, u.password_hash)) return res.status(400).json({ error: 'Elegí una contraseña distinta a la que tenías' })
+  await pool.execute('UPDATE users SET password_hash = ?, debe_cambiar_clave = 0 WHERE id = ?', [await bcrypt.hash(nueva, 10), req.user.id])
+  res.json({ ok: true, user: buildUserResponse({ ...req.user, debe_cambiar_clave: 0 }) })
+}
+
 export async function me(req, res) {
   res.json({ user: buildUserResponse(req.user) })
-}
+}
