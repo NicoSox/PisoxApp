@@ -17,7 +17,7 @@ export async function notificar(userId, titulo, cuerpo, tipo = 'general', refere
   const [[user]] = await pool.execute(`SELECT expo_push_token, push_activo, push_canales FROM users WHERE id = ? AND activo = 1`, [userId])
   if (!user?.expo_push_token || !user.push_activo) return
   // No se espera a Expo: si anda lento, no demora a quien está usando la app
-  mandar(user, r.insertId, { title: titulo, body: cuerpo, data: { id: r.insertId, tipo, referenciaId } }).catch(e => console.error('[push]', e.message))
+  mandar(user, r.insertId, { title: titulo, body: cuerpo, data: { id: r.insertId, tipo, referenciaId, para: userId } }).catch(e => console.error('[push]', e.message))
 }
 
 async function mandar(user, notifId, mensaje) {

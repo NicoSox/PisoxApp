@@ -6,6 +6,7 @@ import pool from '../utils/db.js'
 import { borrarArchivo as borrar } from '../utils/archivos.js'
 import { propiedadAccesible, esStaff, esAdmin } from '../utils/garantia.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
+import { firmarDocumento, firmaDeDocumento } from '../utils/firmas.js'
 
 const API_URL    = process.env.API_URL || ''
 const UPLOAD_DIR = process.env.UPLOAD_DIR || 'uploads'
@@ -23,6 +24,9 @@ function leerDibujo(v) {
 const avisarCliente = (prop, id) => notificar(
   prop.user_id, 'Nuevo plano disponible', `Ya podés ver el plano de "${prop.nombre}" en la app.`, 'plano', id).catch(() => {})
 
+// La firma y el sello son de quien hizo el plano (los tiene cargados en su cuenta)
+const firmar = (id, user) => firmarDocumento('plano', id, user.id).catch(e => console.error('[firma]', e.message))
+
 // GET /api/planos/:id — con el dibujo
 export async function getPlano(req, res) {
   const [[p]] = await pool.execute(`SELECT * FROM planos WHERE id = ? AND activo = 1`, [req.params.id])
@@ -30,6 +34,7 @@ export async function getPlano(req, res) {
   if (!prop || (!esStaff(req.user) && !p.visible_cliente)) return res.status(404).json({ error: 'Plano no encontrado' })
   p.datos = p.datos ? JSON.parse(p.datos) : null
   p.propiedad_nombre = prop.nombre; p.direccion = prop.direccion
+  p.firma = await firmaDeDocumento('plano', p.id, p.subido_por)
   res.json(p)
 }
 
@@ -51,6 +56,7 @@ export async function crearDibujo(req, res) {
   const [r] = await pool.execute(
     `INSERT INTO planos (propiedad_id, trabajo_id, tipo, titulo, archivo_url, es_pdf, datos, visible_cliente, subido_por) VALUES (?, ?, ?, ?, NULL, 0, ?, ?, ?)`,
     [prop.id, trabajoId, req.body.tipo === 'electrico' ? 'electrico' : 'casa', titulo, datos, visible, req.user.id])
+  await firmar(r.insertId, req.user)
   if (visible) await avisarCliente(prop, r.insertId)
   else if (!esAdmin(req.user)) await notificarAdmins('Plano para revisar', `${req.user.nombre} dibujó "${titulo}" de ${prop.nombre}. Revisalo y dáselo al cliente.`, 'plano', r.insertId)
   res.status(201).json({ id: r.insertId, visible_cliente: visible, ok: true })
@@ -68,6 +74,8 @@ export async function actualizarPlano(req, res) {
   const visible = esAdmin(req.user) && req.body.publicar !== undefined ? (req.body.publicar ? 1 : 0) : p.visible_cliente
   await pool.execute(`UPDATE planos SET titulo = ?, tipo = ?, datos = ?, visible_cliente = ? WHERE id = ?`,
     [String(req.body.titulo || p.titulo).trim().slice(0, 150), ['electrico', 'casa'].includes(req.body.tipo) ? req.body.tipo : p.tipo, datos, visible, p.id])
+  // Si lo cambió otra persona, lo firma esa persona
+  if (req.body.datos !== undefined && datos !== p.datos) await firmar(p.id, req.user)
   if (visible && !p.visible_cliente) {
     const prop = await propiedadAccesible(pool, p.propiedad_id, req.user)
     if (prop) await avisarCliente(prop, p.id)
@@ -124,6 +132,7 @@ export async function createPlano(req, res) {
     ]
   )
 
+  await firmar(r.insertId, req.user)
   if (esAdmin(req.user)) await avisarCliente(prop, r.insertId)
   else await notificarAdmins('Plano para revisar', `${req.user.nombre} subió un plano de ${prop.nombre}. Revisalo y dáselo al cliente.`, 'plano', r.insertId)
 

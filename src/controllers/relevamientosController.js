@@ -1,6 +1,7 @@
 // src/controllers/relevamientosController.js
 import pool from '../utils/db.js'
 import { cerrar } from '../utils/agenda.js'
+import { asentarRealizada, textoAtraso } from '../utils/vencimientos.js'
 import { notificarAdmins } from '../services/pushService.js'
 import { limpiarItems, leerLista, armarPresupuesto, calcularTotales, configPresupuesto } from '../utils/precios.js'
 import { minutosEstimados } from '../utils/duracion.js'
@@ -222,10 +223,7 @@ export async function updateRelevamiento(req, res) {
   // precios en vez de tipear todo de nuevo a mano.
   if (estado === 'enviado' && rel.estado !== 'enviado') {
     await cerrar('visita', rel.visita_id)
-    await pool.execute(
-      `UPDATE visitas_tecnicas SET estado='realizada' WHERE id=?`,
-      [rel.visita_id]
-    )
+    const atraso = textoAtraso(await asentarRealizada(rel.visita_id, req.body.hecha))
 
     // La generación del presupuesto/trabajo es una automatización *secundaria*:
     // si algo acá falla, el relevamiento ya se guardó arriba y no debe perderse
@@ -314,7 +312,7 @@ export async function updateRelevamiento(req, res) {
 
       await notificarAdmins(
         'Relevamiento enviado',
-        `El técnico ${req.user.nombre} cargó el relevamiento de "${ctx.propiedad_nombre}". El presupuesto #${numero} ${armado.faltan ? `quedó armado, pero faltan ${armado.faltan} precio(s)` : 'ya quedó armado con los precios de la lista'}: revisalo y enviáselo al cliente.`,
+        `El técnico ${req.user.nombre} cargó el relevamiento de "${ctx.propiedad_nombre}". El presupuesto #${numero} ${armado.faltan ? `quedó armado, pero faltan ${armado.faltan} precio(s)` : 'ya quedó armado con los precios de la lista'}: revisalo y enviáselo al cliente.${atraso}`,
         'visita',
         rel.visita_id
       )
@@ -322,7 +320,7 @@ export async function updateRelevamiento(req, res) {
       console.error('[relevamiento->presupuesto] Falló la generación automática:', err)
       await notificarAdmins(
         'Relevamiento enviado (revisar presupuesto)',
-        `El técnico ${req.user.nombre} cargó el relevamiento, pero no pudimos generar el presupuesto automáticamente. Creálo a mano para este cliente.`,
+        `El técnico ${req.user.nombre} cargó el relevamiento, pero no pudimos generar el presupuesto automáticamente. Creálo a mano para este cliente.${atraso}`,
         'visita',
         rel.visita_id
       )

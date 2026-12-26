@@ -9,7 +9,9 @@ export async function getConfiguracion(req, res) {
   )
   // Devolver como objeto clave:valor para fácil uso en el frontend
   const config = {}
-  rows.forEach(r => { config[r.clave] = r.valor })
+  // Cómo se reparte la plata no es asunto de los clientes ni de los técnicos
+  const admin = ['admin', 'superadmin'].includes(req.user?.rol)
+  rows.forEach(r => { if (admin || !/^(reparto_|admin_paga|encargado_elige|avisar_cambios)/.test(r.clave)) config[r.clave] = r.valor })
   res.json(config)
 }
 
@@ -41,6 +43,9 @@ export async function updateConfiguracion(req, res) {
   for (const [k, t] of [['aviso_baja_horas', 'El aviso del técnico'], ['cambio_cliente_horas', 'El cambio de turno del cliente']]) if (c[k] !== undefined && !(Number(c[k]) >= 0 && Number(c[k]) <= 168)) return res.status(400).json({ error: `${t} va de 0 a 168 horas` })
   if (c.velocidad_kmh !== undefined && !(Number(c.velocidad_kmh) >= 5 && Number(c.velocidad_kmh) <= 90)) return res.status(400).json({ error: 'La velocidad va de 5 a 90 km/h' })
   if (c.horas_pico && !String(c.horas_pico).split(',').every(t => /^\s*([01]\d|2[0-3]):[0-5]\d\s*-\s*([01]\d|2[0-3]):[0-5]\d\s*$/.test(t))) return res.status(400).json({ error: 'Las horas pico van como 07:00-09:00, 12:00-14:00' })
+
+  if (c.reparto_jefe_pct !== undefined && !(Number(String(c.reparto_jefe_pct).replace(',', '.')) >= 0 && Number(String(c.reparto_jefe_pct).replace(',', '.')) <= 100)) return res.status(400).json({ error: 'El porcentaje del jefe va de 0 a 100' })
+  if (c.reparto_desde !== undefined && !esFecha(c.reparto_desde)) return res.status(400).json({ error: 'La fecha del reparto no es válida' })
 
   await Promise.all(entries.map(([clave, valor]) =>
     pool.execute(

@@ -1,5 +1,6 @@
 import bcrypt from 'bcryptjs'
 import pool from '../utils/db.js'
+import { cortarSueldo } from '../utils/sueldos.js'
 import { especialidadesDe, guardarEspecialidades } from '../utils/especialidades.js'
 
 const PASSWORD_REGEX = /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/
@@ -192,6 +193,8 @@ export async function updateUser(req, res) {
     ]
   )
 
+  if (activo === 0 && current.activo) await cortarSueldo(id, req.user.id)
+
   if ((rol || current.rol) === 'user') {
     await pool.execute(`INSERT IGNORE INTO clientes (user_id) VALUES (?)`, [id])
   }
@@ -223,7 +226,8 @@ export async function deleteUser(req, res) {
   // Con historial no se borra: se llevaría visitas, trabajos y garantías
   const [[h]] = await pool.query(
     `SELECT (SELECT COUNT(*) FROM trabajos_cliente WHERE tecnico_id = ?) + (SELECT COUNT(*) FROM visitas_tecnicas WHERE tecnico_asignado_id = ?) + (SELECT COUNT(*) FROM asistencias WHERE user_id = ? AND presente = 1)
-          + (SELECT COUNT(*) FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id WHERE c.user_id = ?) AS n`, [id, id, id, id])
+          + (SELECT COUNT(*) FROM equipo_trabajo WHERE user_id = ?) + (SELECT COUNT(*) FROM pagos_equipo WHERE user_id = ?) + (SELECT COUNT(*) FROM gastos_trabajo WHERE user_id = ?)
+          + (SELECT COUNT(*) FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id WHERE c.user_id = ?) AS n`, [id, id, id, id, id, id, id])
   if (Number(h.n)) return res.status(409).json({ error: 'Tiene visitas o trabajos en el historial. Desactivalo: no entra más y no se pierde nada.' })
   await pool.execute('DELETE FROM users WHERE id = ?', [id])
   res.json({ ok: true })

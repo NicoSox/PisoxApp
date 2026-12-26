@@ -1,7 +1,8 @@
 // src/controllers/visitasController.js
+import { acomodar, SQL_ACOMPANAN, SQL_VOY } from '../utils/equipo.js'
 import pool from '../utils/db.js'
-import { turnosLibres, reservar, liberar, cerrar, proximoTurno, fechaTexto, configAgenda, fechaNoPermitida, esFecha, anticipacionDe } from '../utils/agenda.js'
-import { getSemanaCiclo } from './scheduleMLController.js'
+import { turnosLibres, reservar, liberar, cerrar, proximoTurno, fechaTexto, configAgenda, fechaNoPermitida, esFecha, anticipacionDe, cargarMeli, diaMeli } from '../utils/agenda.js'
+import { asentarRealizada } from '../utils/vencimientos.js'
 import { buscarAsignacion, moverTurno, pedirOtroTurno } from '../utils/reasignar.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
 
@@ -10,38 +11,13 @@ import { notificar, notificarAdmins } from '../services/pushService.js'
 // zona horaria negativa (ej. Argentina, UTC-3) eso puede caer en el día anterior
 // al leerlo con .getDay()/.getDate() en hora local, salteando días por error.
 // Estos helpers trabajan siempre con año/mes/día explícitos, sin pasar por UTC.
-function parseFechaLocal(fechaStr) {
-  const [y, m, d] = fechaStr.split('-').map(Number)
-  return new Date(y, m - 1, d)
-}
-
 // ── DISPONIBILIDAD ────────────────────────────────────────────────────────────
 
 /**
  * Calcula si un técnico va a ML en una fecha dada
  */
 export async function tecnicoEnML(tecnicoId, fecha) {
-  // Día suelto asignado a mano (fuera de la rotación)
-  const [[puntual]] = await pool.execute(
-    `SELECT id FROM schedule_mercadolibre
-     WHERE tecnico_id = ? AND activo = 1 AND es_bucle = 0 AND fecha = ? LIMIT 1`,
-    [tecnicoId, String(fecha).slice(0, 10)]
-  )
-  if (puntual) return true
-
-  const d = parseFechaLocal(fecha)
-  const diaSem = d.getDay() // 1=lun...5=vie
-  if (diaSem === 0 || diaSem === 6) return false
-  // Misma numeración continua de semanas que usa la rotación (antes acá
-  // había quedado la vieja, por día del mes, y no coincidía)
-  const semana = getSemanaCiclo(d.getFullYear(), d.getMonth(), d.getDate())
-
-  const [[row]] = await pool.execute(
-    `SELECT id FROM schedule_mercadolibre
-     WHERE tecnico_id = ? AND es_bucle = 1 AND semana_del_mes = ? AND dia_semana = ? AND activo = 1 LIMIT 1`,
-    [tecnicoId, semana, diaSem]
-  )
-  return !!row
+  return !!diaMeli(await cargarMeli([Number(tecnicoId)]), Number(tecnicoId), String(fecha).slice(0, 10))
 }
 
 // Administración puede elegir el técnico a mano; al cliente no se le hace caso
@@ -77,7 +53,7 @@ export async function getDisponibilidad(req, res) {
 export async function listVisitas(req, res) {
   const { estado, tecnico_id, desde, hasta } = req.query
   let sql = `SELECT v.*, p.nombre as propiedad_nombre, p.direccion, p.lat, p.lng, (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final, (SELECT cf.telefono FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final_telefono,
-             u.nombre as cliente_nombre, t.nombre as tecnico_nombre,
+             u.nombre as cliente_nombre, t.nombre as tecnico_nombre, ${SQL_ACOMPANAN('visita', 'v.id')} AS acompanan,
              z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
              FROM visitas_tecnicas v
              JOIN propiedades p ON p.id = v.propiedad_id
@@ -92,7 +68,7 @@ export async function listVisitas(req, res) {
 
   // El técnico/relevador solo ve sus visitas
   if (['tecnico', 'relevador'].includes(req.user.rol)) {
-    sql += ' AND v.tecnico_asignado_id = ?'; params.push(req.user.id)
+    sql += ` AND (v.tecnico_asignado_id = ? OR ${SQL_VOY('visita', 'v.id')})`; params.push(req.user.id, req.user.id)
   }
   if (estado)     { sql += ' AND v.estado = ?';               params.push(estado) }
   if (tecnico_id) { sql += ' AND v.tecnico_asignado_id = ?';  params.push(tecnico_id) }
@@ -112,7 +88,7 @@ export async function getMisVisitas(req, res) {
 
   const [rows] = await pool.execute(
     `SELECT v.*, p.nombre as propiedad_nombre, p.direccion, p.lat, p.lng, (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final, (SELECT cf.telefono FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final_telefono,
-            t.nombre as tecnico_nombre, z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
+            t.nombre as tecnico_nombre, ${SQL_ACOMPANAN('visita', 'v.id')} AS acompanan, z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
      FROM visitas_tecnicas v
      JOIN propiedades p ON p.id = v.propiedad_id
      LEFT JOIN users t ON t.id = v.tecnico_asignado_id
@@ -129,7 +105,7 @@ export async function getMisVisitas(req, res) {
 export async function getVisita(req, res) {
   const [[visita]] = await pool.execute(
     `SELECT v.*, p.nombre as propiedad_nombre, p.direccion, p.lat, p.lng, (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final, (SELECT cf.telefono FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final_telefono, p.zona_id,
-            u.nombre as cliente_nombre, c.user_id as cliente_user_id, c.telefono as cliente_telefono, t.nombre as tecnico_nombre,
+            u.nombre as cliente_nombre, c.user_id as cliente_user_id, c.telefono as cliente_telefono, t.nombre as tecnico_nombre, ${SQL_ACOMPANAN('visita', 'v.id')} AS acompanan,
             z.nombre as zona_nombre, h.nombre as habitacion_nombre, ttv.nombre as tipo_trabajo_nombre, ttv.icono as tipo_trabajo_icono
      FROM visitas_tecnicas v
      JOIN propiedades p ON p.id = v.propiedad_id
@@ -218,6 +194,8 @@ export async function createVisita(req, res) {
     const prox = await proximoTurno({ zonaId: prop.zona_id, propiedadId: prop.id, dur: durVisita, tipoTrabajoId, para: 'visita', esCliente: req.user.rol === 'user', antMin: await anticipacionDe(req.user.id) }, fecha_solicitada, hora)
     return res.status(409).json({ error: `Ese horario ya no está libre.${prox ? ` El próximo es el ${fechaTexto(prox.fecha)} a las ${prox.hora}.` : ' Elegí otro.'}`, proximo: prox })
   }
+  // Vino del aviso de mantenimiento: deja de avisarse hasta que se haga
+  if (Number(req.body.mantenimiento_id)) await pool.query(`UPDATE mantenimientos SET estado = 'agendado', visita_id = ? WHERE id = ? AND propiedad_id = ? AND estado = 'activo'`, [visitaId, Number(req.body.mantenimiento_id), prop.id])
   const cuando = `${fechaTexto(fecha_solicitada)} ${tecnico?.hora ? `a las ${tecnico.hora}` : `a la ${franja}`}`
 
   // Notificar al cliente (aunque la haya pedido administración por él)
@@ -253,6 +231,7 @@ export async function createVisita(req, res) {
     )
   }
 
+  if (tecnico) await acomodar('visita', visitaId)
   res.status(201).json({ id: visitaId, hora: tecnico?.hora || null, tecnico_asignado: tecnico ? { tecnico_id: tecnico.tecnico_id, nombre: tecnico.nombre } : null, ok: true })
 }
 
@@ -303,6 +282,10 @@ export async function updateVisita(req, res) {
      franja_confirmada || visita.franja_confirmada,
      notas_admin || visita.notas_admin, req.params.id]
   )
+
+  if (estado === 'realizada' && visita.estado !== 'realizada') await asentarRealizada(visita.id, req.body.hecha)
+
+  if (estado !== visita.estado || mueve) await acomodar('visita', visita.id, { quien: req.user.id })
 
   // Avisar al técnico si administración le asignó la visita
   if (tecnico_asignado_id && Number(tecnico_asignado_id) !== visita.tecnico_asignado_id) {

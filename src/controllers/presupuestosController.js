@@ -1,6 +1,8 @@
 import pool from '../utils/db.js'
 import { notificar } from '../services/pushService.js'
+import { ahora } from '../utils/agenda.js'
 import { respetarLista, calcularTotales } from '../utils/precios.js'
+import { firmarDocumento, firmaDeDocumento } from '../utils/firmas.js'
 
 // ── Helpers ───────────────────────────────────────────────────
 function parseJSON(val, fallback = []) {
@@ -32,6 +34,8 @@ export async function obtener(req, res) {
   const [[tc]] = await pool.query('SELECT id, relevamiento_id FROM trabajos_cliente WHERE presupuesto_id = ? LIMIT 1', [p.id])
   p.trabajo_id = tc?.id || null
   p.relevamiento_id = tc?.relevamiento_id || null
+  // Lo firma quien lo envía. Mientras es borrador se ve la de quien lo está armando
+  p.firma = await firmaDeDocumento('presupuesto', p.id, p.estado === 'borrador' ? req.user.id : null)
   res.json(p)
 }
 
@@ -61,7 +65,7 @@ export async function crear(req, res) {
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
       numero,
-      fecha || new Date().toISOString().slice(0, 10),
+      fecha || ahora().fecha,
       cliente_nombre || '',
       cliente_telefono || '',
       cliente_domicilio || '',
@@ -78,6 +82,7 @@ export async function crear(req, res) {
       estado || 'borrador',
     ]
   )
+  if (estado && estado !== 'borrador') await firmarDocumento('presupuesto', result.insertId, req.user.id)
   res.status(201).json({ id: result.insertId, numero })
 }
 
@@ -130,6 +135,8 @@ export async function actualizar(req, res) {
     ]
   )
 
+  if (estado && estado !== 'borrador' && previo.estado === 'borrador') await firmarDocumento('presupuesto', Number(req.params.id), req.user.id)
+
   // Si el presupuesto pasa a 'enviado' y está vinculado a un trabajo de cliente
   // (generado automáticamente al completar un relevamiento), ese es el momento
   // en que el cliente realmente lo ve: promovemos el trabajo de 'presupuestando'
@@ -163,5 +170,6 @@ export async function actualizar(req, res) {
 // DELETE /api/presupuestos/:id
 export async function eliminar(req, res) {
   await pool.query('DELETE FROM presupuestos WHERE id = ?', [req.params.id])
+  await pool.query(`DELETE FROM firmas_documento WHERE tipo = 'presupuesto' AND ref_id = ?`, [req.params.id])
   res.json({ ok: true })
 }

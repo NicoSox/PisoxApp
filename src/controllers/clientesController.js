@@ -7,6 +7,7 @@ import { prepararTrabajo, esAdmin } from '../utils/garantia.js'
 import { esFecha } from '../utils/agenda.js'
 import { notificar } from '../services/pushService.js'
 import { coordenada, zonaDelPunto } from '../utils/geo.js'
+import { barriosSinServicio } from '../utils/coberturaCasas.js'
 
 const TIPOS_LUGAR = ['casa', 'departamento', 'negocio', 'oficina', 'empresa', 'otro']
 const tipoLugar = (t) => (TIPOS_LUGAR.includes(t) ? t : 'casa')
@@ -60,6 +61,14 @@ async function zonaPorMapa(punto, zona) {
   if (r.excluida) return { zona_id: null, localidad_id: zona.localidad_id }
   if (!r.hay_mapa || r.sin_dibujar.includes(zona.zona_id)) return zona
   return { zona_id: null, localidad_id: zona.localidad_id }
+}
+
+// El cliente eligió la zona a mano y en esa ciudad hay barrios donde no se va:
+// sin la casa en el mapa no se puede saber, así que se la pide.
+async function faltaUbicar(user, punto, zona) {
+  if (punto || user.rol !== 'user' || !zona.zona_id) return null
+  const no = await barriosSinServicio(zona.localidad_id)
+  return no.length ? `En esa ciudad hay barrios a los que no llegamos (${no.slice(0, 4).join(', ')}${no.length > 4 ? ` y ${no.length - 4} más` : ''}). Marcá la casa en el mapa y te confirmamos al toque.` : null
 }
 
 async function lugarDelUsuario(req, id) {
@@ -392,6 +401,8 @@ export async function createPropiedad(req, res) {
   if (zona.error) return res.status(400).json({ error: zona.error })
   const punto = coordenada(req.body.lat, req.body.lng)
   zona = await zonaPorMapa(punto, zona)
+  const falta = await faltaUbicar(req.user, punto, zona)
+  if (falta) return res.status(400).json({ error: falta, ubicar: true })
 
   // Administración carga la casa a nombre del cliente (/clientes/:id/propiedades)
   let dueno = req.user.id
@@ -440,6 +451,8 @@ export async function updatePropiedad(req, res) {
   // lat/lng: si no vienen quedan como estaban; null las borra
   const punto = req.body.lat === undefined ? coordenada(actual.lat, actual.lng) : coordenada(req.body.lat, req.body.lng)
   if (req.body.lat !== undefined) zona = await zonaPorMapa(punto, zona)
+  const falta = Number(zona.zona_id) !== Number(actual.zona_id) ? await faltaUbicar(req.user, punto, zona) : null
+  if (falta) return res.status(400).json({ error: falta, ubicar: true })
 
   const tipoFinal = tipo ? tipoLugar(tipo) : actual.tipo
   const cambiaTipo = tipoFinal !== actual.tipo

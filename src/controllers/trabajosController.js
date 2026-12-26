@@ -8,6 +8,10 @@ import { minutosEstimados } from '../utils/duracion.js'
 import { leerLista } from '../utils/precios.js'
 import { prepararTrabajo, sumarMeses, hoyLocal, soloFecha, esStaff, esAdmin } from '../utils/garantia.js'
 import { leerFirmaSello } from './firmaSelloController.js'
+import { firmaDeDocumento } from '../utils/firmas.js'
+import { leerConformidad, guardarConformidad, firmarDespues, leerFirmado, firmaPendiente, pedirFirma } from '../utils/conformidad.js'
+import { programar } from '../utils/mantenimiento.js'
+import { acomodar, fijarReparto, SQL_ACOMPANAN, SQL_VOY } from '../utils/equipo.js'
 import crypto from 'crypto'
 
 const API_URL   = process.env.API_URL || ''
@@ -21,7 +25,7 @@ export async function listTrabajos(req, res) {
              p.nombre as propiedad_nombre, p.direccion, (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final,
              tt.nombre as tipo_trabajo, tt.icono,
              st.nombre as subtipo_trabajo, st.garantia_meses,
-             u.nombre as tecnico_nombre,
+             u.nombre as tecnico_nombre, ${SQL_ACOMPANAN('trabajo', 'tc.id')} AS acompanan,
              cu.nombre as cliente_nombre
              FROM trabajos_cliente tc
              JOIN propiedades p ON p.id = tc.propiedad_id
@@ -34,7 +38,8 @@ export async function listTrabajos(req, res) {
   const params = []
 
   if (req.user.rol === 'tecnico') {
-    sql += ' AND tc.tecnico_id = ?'; params.push(req.user.id)
+    // Lo que lleva y a lo que acompaña
+    sql += ` AND (tc.tecnico_id = ? OR ${SQL_VOY('trabajo', 'tc.id')})`; params.push(req.user.id, req.user.id)
   }
   if (propiedad_id) { sql += ' AND tc.propiedad_id = ?'; params.push(propiedad_id) }
   if (cliente_id)   { sql += ' AND tc.cliente_id = ?';   params.push(cliente_id) }
@@ -43,6 +48,7 @@ export async function listTrabajos(req, res) {
 
   sql += ' ORDER BY tc.created_at DESC'
   const [rows] = await pool.execute(sql, params)
+  if (!esAdmin(req.user)) for (const t of rows) { delete t.precio; delete t.cobro_cerrado; delete t.reparto_base }
   res.json(rows)
 }
 
@@ -60,7 +66,7 @@ export async function getMisTrabajos(req, res) {
              tt.nombre as tipo_trabajo, tt.icono,
              st.nombre as subtipo_trabajo,
              h.nombre as habitacion_nombre, e.nombre as entidad_nombre,
-             u.nombre as tecnico_nombre
+             u.nombre as tecnico_nombre, ${SQL_ACOMPANAN('trabajo', 'tc.id')} AS acompanan
              FROM trabajos_cliente tc
              JOIN propiedades p ON p.id = tc.propiedad_id
              LEFT JOIN tipos_trabajo tt ON tt.id = tc.tipo_trabajo_id
@@ -93,8 +99,8 @@ export async function getTrabajo(req, res) {
              (SELECT ta.franja FROM turnos_agendados ta WHERE ta.trabajo_id = tc.id AND ta.estado <> 'cancelado' ORDER BY ta.id DESC LIMIT 1) as franja,
             p.nombre as propiedad_nombre, p.direccion, p.zona_id, p.lat, p.lng, (SELECT cf.nombre FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final, (SELECT cf.telefono FROM clientes_finales cf WHERE cf.id = p.cliente_final_id) as cliente_final_telefono,
             tt.nombre as tipo_trabajo, tt.icono,
-            st.nombre as subtipo_trabajo, st.garantia_meses,
-            u.nombre as tecnico_nombre,
+            st.nombre as subtipo_trabajo, st.garantia_meses, st.mantenimiento_meses,
+            u.nombre as tecnico_nombre, ${SQL_ACOMPANAN('trabajo', 'tc.id')} AS acompanan,
             cu.nombre as cliente_nombre, c.user_id as cliente_user_id, c.telefono as cliente_telefono,
             pr.numero as presupuesto_numero, pr.total as presupuesto_total,
             pr.notas as presupuesto_notas,
@@ -127,6 +133,9 @@ export async function getTrabajo(req, res) {
     [tc.id]
   ).catch(() => [[]])
   tc.planos = planos
+  tc.conformidad = await leerFirmado(tc.id, false)
+  if (tc.conformidad && !tc.conformidad.firmo_cliente) tc.conformidad.sin_app = !!(await firmaPendiente(tc.id))?.sin_app
+  if (!esAdmin(req.user)) { delete tc.precio; delete tc.cobro_cerrado; delete tc.reparto_base; delete tc.reparto_de; delete tc.reparto_manual }
   tc.tiene_certificado = tc.estado === 'completado' && Number(tc.garantia_meses) > 0 && !!tc.garantia_hasta
 
   res.json(tc)
@@ -180,7 +189,15 @@ export async function createTrabajo(req, res) {
     const [[eq]] = Number(req.body.entidad_id) ? await pool.execute(`SELECT id, habitacion_id FROM entidades WHERE id = ? AND propiedad_id = ? AND activo = 1`, [Number(req.body.entidad_id), propiedad_id]) : [[]]
     const min = await minutosEstimados([], { tipoTrabajoId: Number(tipo_trabajo_id) || null, subtipoTrabajoId: Number(subtipo_trabajo_id) || null })
     await pool.execute(`UPDATE trabajos_cliente SET estado = 'aprobado', horas_estimadas = ?, habitacion_id = ?, entidad_id = ? WHERE id = ?`, [min / 60, eq?.habitacion_id || Number(req.body.habitacion_id) || null, eq?.id || null, r.insertId])
+    if (Number(req.body.mantenimiento_id)) await pool.query(`UPDATE mantenimientos SET estado = 'agendado', turno_trabajo_id = ?, visita_id = NULL WHERE id = ? AND propiedad_id = ?`, [r.insertId, Number(req.body.mantenimiento_id), propiedad_id])
   }
+  // Ya se hizo: administración dice quiénes fueron, sin avisarles nada
+  if (tecnico_id && Array.isArray(req.body.acompanan)) {
+    await pool.query(`UPDATE trabajos_cliente SET equipo_manual = 1 WHERE id = ?`, [r.insertId])
+    await pool.query(`INSERT IGNORE INTO equipo_trabajo (tipo, ref_id, user_id, acompana, avisado, agregado_por) SELECT 'trabajo', ?, id, 1, 'sin fecha', ? FROM users WHERE id IN (?) AND id <> ? AND rol IN ('tecnico', 'relevador', 'admin', 'superadmin')`,
+      [r.insertId, req.user.id, [0, ...req.body.acompanan.map(Number).filter(Boolean).slice(0, 20)], Number(tecnico_id)])
+  }
+  if (tecnico_id) await acomodar('trabajo', r.insertId)
   res.status(201).json({ id: r.insertId, ok: true })
 }
 
@@ -230,6 +247,7 @@ export async function presupuestoDelTrabajo(req, res) {
     numero: p.numero, fecha: p.fecha, cliente_nombre: p.cliente_nombre, cliente_telefono: p.cliente_telefono, cliente_domicilio: p.cliente_domicilio,
     mano_obra: leerLista(p.mano_obra), materiales: leerLista(p.materiales), incluir_materiales: p.incluir_materiales, iva_porcentaje: p.iva_porcentaje,
     solicitar_adelanto: p.solicitar_adelanto, porcentaje_adelanto: p.porcentaje_adelanto, notas: p.notas, total: p.total, estado: p.estado,
+    firma: await firmaDeDocumento('presupuesto', p.id),
   })
 }
 
@@ -254,6 +272,14 @@ export async function updateTrabajo(req, res) {
   if (req.user.rol === 'tecnico' && (tc.tecnico_id !== req.user.id || (tecnico_id && Number(tecnico_id) !== req.user.id))) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
+  const termina = estado === 'completado' && tc.estado !== 'completado'
+  // El técnico empieza y termina lo suyo; aprobar o cancelar es de administración
+  if (req.user.rol === 'tecnico' && estado && estado !== tc.estado && !(['agendado', 'en_curso'].includes(tc.estado) && ['en_curso', 'completado'].includes(estado))) {
+    return res.status(403).json({ error: 'Ese cambio lo hace administración' })
+  }
+  // Firman el técnico y el cliente, ahí en el momento
+  const conf = termina ? leerConformidad(req.body.conformidad, { exigir: req.user.rol === 'tecnico' }) : { datos: null }
+  if (conf.error) return res.status(400).json({ error: conf.error })
   if (estado === 'cancelado') {
     await liberar('trabajo', tc.id)
     await pool.query(`UPDATE turnos_agendados SET estado = 'cancelado' WHERE trabajo_id = ? AND estado IN ('agendado', 'en_curso')`, [tc.id])
@@ -344,6 +370,14 @@ export async function updateTrabajo(req, res) {
     ]
   )
 
+  if (estado !== tc.estado || tecnico_id) await acomodar('trabajo', tc.id, { quien: req.user.id })
+  if (termina) await fijarReparto(tc.id).catch(e => console.error('[reparto]', e.message))
+  let mantenimiento = null
+  if (termina) {
+    await guardarConformidad(tc.id, conf.datos, req.user)
+    mantenimiento = await programar(tc.id).catch(e => { console.error('[mantenimiento]', e.message); return null })
+  }
+
   // Notificaciones por cambio de estado
   if (estado && estado !== tc.estado) {
     const msgs = {
@@ -353,11 +387,56 @@ export async function updateTrabajo(req, res) {
       completado:    `¡Trabajo completado! ${garantiaMeses > 0 ? `Garantía por ${garantiaMeses} meses.` : ''}`,
       cancelado:     'El trabajo fue cancelado. Contactanos para más información.',
     }
-    if (msgs[estado]) {
+    // Si no firmó, el aviso de terminado es el que le pide la firma
+    const falta = termina ? await firmaPendiente(tc.id) : null
+    if (falta && !falta.no_quiso && !falta.sin_app) await pedirFirma(falta)
+    else if (msgs[estado]) {
       await notificar(tc.cliente_user_id, 'Actualización de trabajo', msgs[estado], 'trabajo', tc.id)
     }
   }
 
+  res.json({ ok: true, mantenimiento })
+}
+
+// GET /api/trabajos/:id/conformidad — con las firmas, para el comprobante
+export async function getConformidad(req, res) {
+  const [[t]] = await pool.query(
+    `SELECT t.id, t.titulo, t.descripcion, t.notas_tecnico, t.tecnico_id, DATE_FORMAT(t.fecha_fin, '%Y-%m-%d') AS fecha_fin, t.garantia_meses, DATE_FORMAT(t.garantia_hasta, '%Y-%m-%d') AS garantia_hasta, t.garantia_meses,
+            c.user_id, COALESCE(cf.nombre, u.nombre) AS cliente, p.nombre AS lugar, p.direccion, tt.nombre AS tipo_trabajo, st.nombre AS subtipo, h.nombre AS ambiente, e.nombre AS equipo
+     FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id JOIN users u ON u.id = c.user_id JOIN propiedades p ON p.id = t.propiedad_id
+     LEFT JOIN clientes_finales cf ON cf.id = p.cliente_final_id LEFT JOIN tipos_trabajo tt ON tt.id = t.tipo_trabajo_id LEFT JOIN subtipos_trabajo st ON st.id = t.subtipo_trabajo_id
+     LEFT JOIN habitaciones h ON h.id = t.habitacion_id LEFT JOIN entidades e ON e.id = t.entidad_id WHERE t.id = ?`, [Number(req.params.id) || 0])
+  const mio = t && (esAdmin(req.user) || t.user_id === req.user.id || t.tecnico_id === req.user.id || (esStaff(req.user) && (await pool.query(`SELECT ${SQL_VOY('trabajo', '?')} AS va`, [t.id, req.user.id]))[0][0].va))
+  const c = mio ? await leerFirmado(t.id) : null
+  if (!c) return res.status(404).json({ error: 'Este trabajo no tiene conformidad firmada' })
+  const { user_id, tecnico_id, ...trabajo } = t
+  res.json({ ...c, trabajo })
+}
+// POST /api/trabajos/:id/conformidad — el cliente no estaba y firma después
+export async function firmarConformidad(req, res) {
+  const [[t]] = await pool.query(`SELECT t.id, t.estado, t.titulo, t.tecnico_id, c.user_id FROM trabajos_cliente t JOIN clientes c ON c.id = t.cliente_id WHERE t.id = ?`, [Number(req.params.id) || 0])
+  const cliente = t?.user_id === req.user.id
+  if (!t || !(esAdmin(req.user) || cliente || t.tecnico_id === req.user.id)) return res.status(404).json({ error: 'No encontrado' })
+  if (t.estado !== 'completado') return res.status(400).json({ error: 'El trabajo todavía no está terminado' })
+  const { datos, error } = leerConformidad(req.body, { exigir: false })
+  if (error) return res.status(400).json({ error })
+  if (!datos?.cliente_firma) return res.status(400).json({ error: 'Falta la firma' })
+  if ((await leerFirmado(t.id, false))?.firmo_cliente) return res.status(409).json({ error: 'Este trabajo ya está firmado' })
+  // Acá se completa solo la parte del cliente: la del técnico queda como estaba
+  await firmarDespues(t.id, { ...datos, tecnico_firma: null, observaciones: null }, { id: cliente ? null : req.user.id, nombre: cliente ? null : req.user.nombre })
+  if (cliente) await notificarAdmins('El cliente firmó', `${datos.cliente_nombre} firmó la conformidad de "${t.titulo}".`, 'trabajo', t.id).catch(() => {})
+  res.json({ ok: true })
+}
+
+// POST /api/trabajos/:id/conformidad/pedir — recordárselo ahora
+export async function pedirConformidad(req, res) {
+  const [[t]] = await pool.query(`SELECT id, tecnico_id FROM trabajos_cliente WHERE id = ?`, [Number(req.params.id) || 0])
+  if (!t || !(esAdmin(req.user) || t.tecnico_id === req.user.id)) return res.status(404).json({ error: 'No encontrado' })
+  const f = await firmaPendiente(t.id)
+  if (!f) return res.status(400).json({ error: 'Este trabajo no tiene una firma pendiente' })
+  if (f.sin_app) return res.status(400).json({ error: 'Este cliente no usa la app. Hacelo firmar en tu teléfono.' })
+  if (f.hace !== null && f.hace < 60) return res.status(400).json({ error: 'Ya se le avisó hace menos de una hora' })
+  await pedirFirma(f)
   res.json({ ok: true })
 }
 
@@ -428,7 +507,7 @@ export async function agendarTrabajo(req, res) {
   if (tc.cliente_user_id !== req.user.id && !esAdmin(req.user)) {
     return res.status(403).json({ error: 'Sin permisos' })
   }
-  if (tc.estado !== 'aprobado' && !(tc.estado === 'reprogramar' && esAdmin(req.user))) {
+  if (tc.estado !== 'aprobado' && !(['reprogramar', 'agendado'].includes(tc.estado) && esAdmin(req.user))) {
     return res.status(400).json({ error: 'Este trabajo todavía no fue aprobado' })
   }
   // Administración puede elegir el técnico a mano (ahí la zona no importa)
@@ -443,6 +522,12 @@ export async function agendarTrabajo(req, res) {
   // Ocupa al técnico todo lo que lleva el trabajo, no una hora fija
   const dur = Math.max(Math.round((Number(tc.horas_estimadas) || 1) * 60), 15)
   let ocupado = false
+  // Ya tenía turno (se atrasó o cambia de técnico): se suelta el lugar viejo y, si
+  // el nuevo no se puede, se deja todo como estaba
+  const mueve = tc.estado === 'agendado'
+  const [antes] = mueve ? await pool.query(`SELECT tecnico_id, fecha, desde, hasta, tipo, ref_id FROM agenda_bloques WHERE tipo = 'trabajo' AND ref_id = ?`, [tc.id]) : [[]]
+  const [turnosViejos] = mueve ? await pool.query(`SELECT id FROM turnos_agendados WHERE trabajo_id = ? AND estado = 'agendado'`, [tc.id]) : [[]]
+  if (mueve) await liberar('trabajo', tc.id)
   const op = { soloId, zonaId: tc.zona_id, propiedadId: tc.propiedad_id, fecha, franja, hora, dur, tipoTrabajoId: tc.tipo_trabajo_id, para: 'trabajo', tipo: 'trabajo' }
   const tecnico = await reservar(op, async (t) => {
     if (!t) return null
@@ -454,6 +539,11 @@ export async function agendarTrabajo(req, res) {
       [tc.id, t.tecnico_id, fecha, franja, t.hora, dur, Math.min(dur / 60, 99.99)])
     return tc.id
   })
+  if (mueve && !tecnico && antes.length) await pool.query(`INSERT INTO agenda_bloques (tecnico_id, fecha, desde, hasta, tipo, ref_id) VALUES ?`, [antes.map(b => Object.values(b))])
+  if (mueve && tecnico) {
+    if (turnosViejos.length) await pool.query(`UPDATE turnos_agendados SET estado = 'cancelado' WHERE id IN (?)`, [turnosViejos.map(t => t.id)])
+    if (tc.tecnico_id && tc.tecnico_id !== tecnico.tecnico_id) await notificar(tc.tecnico_id, 'Ya no lo tenés asignado', `"${tc.titulo || 'El trabajo'}" en ${tc.lugar} pasó a otro técnico.`, 'trabajo', tc.id).catch(() => {})
+  }
   if (ocupado) return res.status(409).json({ error: 'Este trabajo ya estaba agendado' })
   if (!tecnico && soloId) return res.status(409).json({ error: op.motivo ? `No se puede: ${op.motivo}` : 'Ese técnico no está libre en ese horario', motivo: op.motivo || null, ocupado: true })
   if (!tecnico) {
@@ -465,6 +555,7 @@ export async function agendarTrabajo(req, res) {
   await notificar(tecnico.tecnico_id, 'Nuevo trabajo agendado', `${tc.titulo}: ${fechaTexto(fecha)} a las ${tecnico.hora}, ${tc.lugar} (${tc.direccion}).`, 'trabajo', tc.id)
   await notificarAdmins('Trabajo agendado', `${tc.titulo}: ${fechaTexto(fecha)} a las ${tecnico.hora}. Va ${tecnico.nombre}.`, 'trabajo', tc.id)
 
+  await acomodar('trabajo', tc.id)
   res.json({ ok: true, tecnico: tecnico.nombre, fecha, franja, hora: tecnico.hora, hasta: tecnico.segmentos.at(-1).fecha })
 }
 
@@ -598,7 +689,7 @@ export async function getCertificado(req, res) {
   }
 
   prepararTrabajo(tc)
-  const firmaSello = await leerFirmaSello()
+  const firmaSello = await leerFirmaSello(), conforme = await leerFirmado(tc.id)
 
   res.json({
     codigo,
@@ -618,5 +709,6 @@ export async function getCertificado(req, res) {
     },
     firma: firmaSello.firma ? { imagen: firmaSello.firma.imagen, aclaracion: firmaSello.firma.aclaracion, cargo: firmaSello.firma.cargo } : null,
     sello: firmaSello.sello ? { imagen: firmaSello.sello.imagen } : null,
+    conforme: conforme?.firmo_cliente ? { imagen: conforme.cliente_firma, nombre: conforme.cliente_nombre, documento: conforme.cliente_documento, fecha: conforme.firmado_el } : null,
   })
 }

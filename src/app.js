@@ -37,6 +37,12 @@ import preciosRouter       from './routes/preciosRouter.js'
 import ubicacionRouter     from './routes/ubicacion.js'
 import driveRouter         from './routes/drive.js'
 import legalRouter         from './routes/legal.js'
+import cobrosRouter        from './routes/cobros.js'
+import equipoRouter        from './routes/equipo.js'
+import mantenimientosRouter from './routes/mantenimientos.js'
+import { unaVez }          from './middlewares/unaVez.js'
+import { auditoria }       from './middlewares/auditoria.js'
+import auditoriaRouter     from './routes/auditoria.js'
 import { servirDeDrive, miniatura } from './utils/archivos.js'
 
 import { comprimir }       from './middlewares/comprimir.js'
@@ -78,6 +84,11 @@ app.use((req, res, next) => (req.method === 'GET' && req.path.startsWith(`/${UPL
 // 3 MB: la firma y el sello de los certificados viajan como imagen en el JSON
 app.use(express.json({ limit: '3mb' }))
 app.use(express.urlencoded({ extended: true, limit: '3mb' }))
+
+// Un pedido que se repite por mala señal no se carga dos veces
+app.use('/api', unaVez)
+// Queda anotado qué cambió cada uno del equipo (después de unaVez: lo repetido no se anota dos veces)
+app.use('/api', auditoria)
 
 // Servir imágenes guardadas
 // Los nombres no se repiten, así que el teléfono puede guardarlos y no volver a bajarlos.
@@ -125,6 +136,10 @@ app.use('/api/precios',          requireAuth, preciosRouter)
 // GPS: posición de los técnicos, llegadas y mapa del día
 app.use('/api/drive',            driveRouter)
 app.use('/api/ubicacion',        requireAuth, ubicacionRouter)
+app.use('/api/cobros',           requireAuth, cobrosRouter)
+app.use('/api/mantenimientos',   requireAuth, mantenimientosRouter)
+app.use('/api/equipo',           requireAuth, equipoRouter)
+app.use('/api/auditoria',        requireAuth, auditoriaRouter)
 
 app.get('/api/health', (_req, res) =>
   res.json({ status: 'ok', ts: new Date().toISOString() })

@@ -9,6 +9,7 @@
 import pool from './db.js'
 import { reservar, liberar, proximoTurno, fechaTexto, ahora, aMin, configAgenda, esFecha, fechaNoPermitida } from './agenda.js'
 import { notificar, notificarAdmins } from '../services/pushService.js'
+import { acomodar } from './equipo.js'
 
 const VISITA_ACTIVA  = ['pendiente', 'confirmada']
 const TRABAJO_ACTIVO = ['aprobado', 'agendado', 'en_curso']
@@ -71,6 +72,7 @@ export async function pedirOtroTurno(a, motivo = 'No tenemos técnico disponible
     // 'aprobado' = falta elegir el día: también lo entienden las apps viejas
     await pool.query(`UPDATE trabajos_cliente SET estado = 'aprobado', tecnico_id = NULL, fecha_inicio = NULL, motivo_reprogramacion = ?, reprogramar_desde = UTC_TIMESTAMP() WHERE id = ?`, [motivo.slice(0, 250), a.id])
   }
+  await acomodar(a.tipo, a.id)
   const prox = a.zona_id ? await proximoTurno({ zonaId: a.zona_id, propiedadId: a.propiedad_id, dur: await duracion(a), tipoTrabajoId: a.tipo_trabajo_id, para: a.tipo, esCliente: true }, ahora().fecha).catch(() => null) : null
   await notificar(a.user_id, 'Necesitamos cambiar tu turno', `${motivo} Elegí otro día para "${a.titulo}".${prox ? ` El más próximo es el ${fechaTexto(prox.fecha)} a las ${prox.hora}.` : ''}`, a.tipo, a.id)
   return prox
@@ -88,6 +90,7 @@ export async function reasignar(a, { excluirId, quien = 'El técnico' }) {
       async (t) => (t ? escribir(a, t, a.fecha, a.franja, dur) : null)).catch(() => null)
   }
   if (nuevo) {
+    await acomodar(a.tipo, a.id)
     const cuando = `${fechaTexto(a.fecha)} a las ${nuevo.hora}`
     await notificar(nuevo.tecnico_id, a.tipo === 'visita' ? 'Nueva visita asignada' : 'Nuevo trabajo asignado', `Te asignaron "${a.titulo}" (${a.lugar}) el ${cuando}.`, a.tipo, a.id)
     // Mismo día y hora: solo se le dice quién va a tocar la puerta
@@ -111,6 +114,7 @@ export async function cambiarTurno(a, { fecha, franja, hora }) {
     if (!t && antes.length) await pool.query(`INSERT INTO agenda_bloques (tecnico_id, fecha, desde, hasta, tipo, ref_id) VALUES ?`, [antes.map(b => Object.values(b))])
   }
   if (!t) return null
+  await acomodar(a.tipo, a.id)
   const cuando = `${fechaTexto(fecha)} a las ${t.hora}`
   await notificar(t.tecnico_id, a.tecnico_id === t.tecnico_id ? 'Se movió un turno' : 'Nuevo trabajo asignado', `"${a.titulo}" (${a.lugar}): ${cuando}.`, a.tipo, a.id)
   if (a.tecnico_id && a.tecnico_id !== t.tecnico_id) await notificar(a.tecnico_id, 'Se movió un turno', `"${a.titulo}" (${a.lugar}) pasó a otro día y ya no lo tenés.`, a.tipo, a.id)

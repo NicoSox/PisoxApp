@@ -159,7 +159,7 @@ export async function marcarTodasLeidas(req, res) {
 
 // POST /api/turnos/notificaciones/probar — se manda un aviso a uno mismo
 export async function probarAviso(req, res) {
-  await notificar(req.user.id, 'Prueba de aviso', 'Si escuchaste el sonido, está todo listo.', 'general', null)
+  await notificar(req.user.id, `Prueba para ${req.user.nombre}`, `Es de tu cuenta de ${{ superadmin: 'admin general', admin: 'administración', tecnico: 'técnico', relevador: 'relevador', user: 'cliente' }[req.user.rol] || req.user.rol}. Si escuchaste el sonido, está todo listo.`, 'general', null)
   const [[u]] = await pool.execute(`SELECT expo_push_token IS NOT NULL AS registrado FROM users WHERE id = ?`, [req.user.id])
   res.json({ ok: true, registrado: !!u?.registrado })
 }

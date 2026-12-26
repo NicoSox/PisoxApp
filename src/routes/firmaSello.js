@@ -1,11 +1,11 @@
-// src/routes/firmaSello.js — firma y sello de los certificados (admin general)
+// src/routes/firmaSello.js — firma y sello de cada cuenta del equipo
 import { Router } from 'express'
 import { requireAuth, requireRole } from '../middlewares/auth.js'
 import { getFirmaSello, guardarFirmaSello, borrarFirmaSello } from '../controllers/firmaSelloController.js'
 
 const r = Router()
-const superadmin = requireRole('superadmin')
-r.get   ('/',      requireAuth, superadmin, getFirmaSello)
-r.put   ('/:tipo', requireAuth, superadmin, guardarFirmaSello)
-r.delete('/:tipo', requireAuth, superadmin, borrarFirmaSello)
+const equipo = requireRole('superadmin', 'admin', 'tecnico', 'relevador')
+r.get   ('/',      requireAuth, equipo, getFirmaSello)
+r.put   ('/:tipo', requireAuth, equipo, guardarFirmaSello)
+r.delete('/:tipo', requireAuth, equipo, borrarFirmaSello)
 export default r

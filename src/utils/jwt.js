@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import jwt from 'jsonwebtoken'
 
 const JWT_SECRET = process.env.JWT_SECRET
@@ -10,6 +11,9 @@ if (!JWT_SECRET) {
 export function signJwt(payload) {
   return jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN })
 }
+
+// Ata la sesión a la contraseña: si cambia, las sesiones abiertas dejan de servir
+export const selloClave = (hash) => createHash('sha256').update(String(hash)).digest('base64url').slice(0, 12)
 
 export function verifyJwt(token) {
   return jwt.verify(token, JWT_SECRET)

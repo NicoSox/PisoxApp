@@ -1,7 +1,9 @@
 // src/controllers/catalogoController.js
 // Zonas, tipos de trabajo, subtipos, provincias, localidades
+import { programarViejos } from '../utils/mantenimiento.js'
 import pool from '../utils/db.js'
 import { leerGeo, coordenada, zonaDelPunto } from '../utils/geo.js'
+import { acomodarCasas } from '../utils/coberturaCasas.js'
 import { buscarLugares, barriosDe } from '../utils/osm.js'
 
 // ── PROVINCIAS ────────────────────────────────────────────────────────────────
@@ -106,19 +108,24 @@ export async function crearVariasZonas(req, res) {
   const lista = Array.isArray(req.body.zonas) ? req.body.zonas.slice(0, 300) : []
   const [[loc]] = await pool.execute(`SELECT id FROM localidades WHERE id = ?`, [localidadId])
   if (!loc) return res.status(400).json({ error: 'Elegí la ciudad' })
-  let creadas = 0
-  const repetidas = [], sin_limite = []
+  let creadas = 0, cambiadas = 0
+  const repetidas = [], sin_limite = [], excluida = req.body.excluida ? 1 : 0
   for (const z of lista) {
     const nombre = String(z.nombre || '').trim().slice(0, 100), geo = leerGeo(z.geo)
     if (!nombre) continue
     if (!geo) { sin_limite.push(nombre); continue }
     try {
       await pool.execute(`INSERT INTO zonas (nombre, localidad_id, activo, excluida, geo) VALUES (?, ?, 1, ?, ?)`,
-        [nombre, localidadId, req.body.excluida ? 1 : 0, JSON.stringify(geo)])
+        [nombre, localidadId, excluida, JSON.stringify(geo)])
       creadas++
-    } catch (e) { if (e.code === 'ER_DUP_ENTRY') repetidas.push(nombre); else throw e }
+    } catch (e) {
+      if (e.code !== 'ER_DUP_ENTRY') throw e
+      // Ya estaba cargado: se da vuelta (de "vamos" a "no vamos" o al revés) sin perder el límite que haya dibujado
+      const [r] = await pool.query(`UPDATE zonas SET excluida = ?, activo = 1, geo = COALESCE(geo, ?) WHERE localidad_id = ? AND nombre = ? AND (excluida <> ? OR activo = 0)`, [excluida, JSON.stringify(geo), localidadId, nombre, excluida])
+      if (r.affectedRows) cambiadas++; else repetidas.push(nombre)
+    }
   }
-  res.status(201).json({ ok: true, creadas, repetidas, sin_limite })
+  res.status(201).json({ ok: true, creadas, cambiadas, repetidas, sin_limite, casas: await acomodarCasas() })
 }
 
 // ── ZONAS ─────────────────────────────────────────────────────────────────────
@@ -170,7 +177,7 @@ export async function createZona(req, res) {
       `INSERT INTO zonas (nombre, descripcion, localidad_id, activo, geo, excluida) VALUES (?, ?, ?, ?, ?, ?)`,
       [z.nombre, z.descripcion, z.localidadId, z.activo, z.geo, z.excluida]
     )
-    res.status(201).json({ id: r.insertId })
+    res.status(201).json({ id: r.insertId, casas: await acomodarCasas() })
   } catch (e) {
     if (zonaRepetida(e)) return res.status(409).json({ error: zonaRepetida(e) })
     throw e
@@ -187,7 +194,8 @@ export async function updateZona(req, res) {
       `UPDATE zonas SET nombre=?, descripcion=?, localidad_id=?, activo=?, geo=?, excluida=? WHERE id=?`,
       [z.nombre, z.descripcion, z.localidadId, z.activo, z.geo, z.excluida, req.params.id]
     )
-    res.json({ ok: true })
+    const toca = ['geo', 'excluida', 'activo'].some(k => req.body[k] !== undefined)
+    res.json({ ok: true, casas: toca ? await acomodarCasas() : null })
   } catch (e) {
     if (zonaRepetida(e)) return res.status(409).json({ error: zonaRepetida(e) })
     throw e
@@ -217,6 +225,7 @@ export async function listCobertura(req, res) {
         nombre: z.localidad || 'Otras zonas',
         provincia: z.provincia || null,
         zonas: [],
+        sin_servicio: [],        // barrios de esa ciudad donde no se va
       }
       porClave.set(clave, c)
       ciudades.push(c)
@@ -224,12 +233,14 @@ export async function listCobertura(req, res) {
     porClave.get(clave).zonas.push({ id: z.id, nombre: z.nombre, descripcion: z.descripcion })
   }
   // Para dibujar la cobertura en el mapa (con los barrios donde no se llega)
-  const [mapa] = await pool.execute(`SELECT id, nombre, geo, excluida FROM zonas WHERE activo = 1 AND geo IS NOT NULL`)
+  const [mapa] = await pool.execute(`SELECT id, nombre, localidad_id, geo, excluida FROM zonas WHERE activo = 1 AND geo IS NOT NULL ORDER BY nombre`)
+  for (const z of mapa) if (z.excluida) porClave.get(z.localidad_id ?? 'otras')?.sin_servicio.push(z.nombre)
   res.json({ ciudades, mapa: mapa.map(z => ({ id: z.id, nombre: z.nombre, excluida: !!z.excluida, geo: leerGeo(z.geo) })).filter(z => z.geo) })
 }
 
 export async function deleteZona(req, res) {
   await pool.execute(`DELETE FROM zonas WHERE id=?`, [req.params.id])
+  await acomodarCasas()
   res.json({ ok: true })
 }
 
@@ -239,7 +250,7 @@ export async function listTiposTrabajo(req, res) {
     `SELECT id, nombre, descripcion, icono, duracion_min, activo FROM tipos_trabajo ORDER BY nombre ASC`
   )
   const [subtipos] = await pool.execute(
-    `SELECT id, tipo_trabajo_id, nombre, descripcion, garantia_meses, duracion_min, activo
+    `SELECT id, tipo_trabajo_id, nombre, descripcion, garantia_meses, mantenimiento_meses, duracion_min, activo
      FROM subtipos_trabajo ORDER BY nombre ASC`
   )
   // Anidar subtipos dentro de su tipo
@@ -282,20 +293,25 @@ export async function createSubtipo(req, res) {
   const { tipo_trabajo_id, nombre, descripcion, garantia_meses } = req.body
   if (!nombre?.trim() || !tipo_trabajo_id) return res.status(400).json({ error: 'Nombre y tipo requeridos' })
   const [r] = await pool.execute(
-    `INSERT INTO subtipos_trabajo (tipo_trabajo_id, nombre, descripcion, garantia_meses, duracion_min)
-     VALUES (?, ?, ?, ?, ?)`,
-    [tipo_trabajo_id, nombre.trim(), descripcion || null, garantia_meses || 0, minutos(req.body.duracion_min, null)]
+    `INSERT INTO subtipos_trabajo (tipo_trabajo_id, nombre, descripcion, garantia_meses, duracion_min, mantenimiento_meses)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [tipo_trabajo_id, nombre.trim(), descripcion || null, garantia_meses || 0, minutos(req.body.duracion_min, null), cadaMeses(req.body.mantenimiento_meses) || null]
   )
   res.status(201).json({ id: r.insertId })
 }
 
+// 0 = no se repite · sin dato = no se toca (apps sin actualizar)
+const cadaMeses = (v) => (v === undefined ? null : Math.min(Math.max(Math.round(Number(v)) || 0, 0), 60))
 export async function updateSubtipo(req, res) {
+  const cada = cadaMeses(req.body.mantenimiento_meses)
   const { nombre, descripcion, garantia_meses, activo } = req.body
   await pool.execute(
-    `UPDATE subtipos_trabajo SET nombre=?, descripcion=?, garantia_meses=?, activo=?, duracion_min=? WHERE id=?`,
-    [nombre, descripcion ?? null, garantia_meses || 0, activo ? 1 : 0, minutos(req.body.duracion_min, null), req.params.id]
+    `UPDATE subtipos_trabajo SET nombre=?, descripcion=?, garantia_meses=?, activo=?, duracion_min=?, mantenimiento_meses=COALESCE(?, mantenimiento_meses) WHERE id=?`,
+    [nombre, descripcion ?? null, garantia_meses || 0, activo ? 1 : 0, minutos(req.body.duracion_min, null), cada, req.params.id]
   )
-  res.json({ ok: true })
+  // Los que ya se hicieron también entran en la cuenta
+  const sumados = cada > 0 ? await programarViejos(Number(req.params.id)).catch(e => { console.error('[mantenimiento]', e.message); return 0 }) : 0
+  res.json({ ok: true, sumados })
 }
 
 export async function deleteSubtipo(req, res) {

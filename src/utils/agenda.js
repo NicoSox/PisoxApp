@@ -124,7 +124,8 @@ export async function candidatos({ zonaId, tipoTrabajoId = null, para = 'visita'
     : "u.rol IN ('tecnico', 'relevador') AND u.hace_relevamientos = 1"
   const [r] = await pool.query(
     `SELECT DISTINCT tz.tecnico_id, u.nombre, u.zona_base_id FROM tecnico_zonas tz JOIN users u ON u.id = tz.tecnico_id
-     WHERE tz.zona_id = ? AND u.activo = 1 AND ${quienes}${esp.sql}${fuera(excluirId).length ? ' AND tz.tecnico_id NOT IN (?)' : ''}`,
+     WHERE tz.zona_id = ? AND u.activo = 1 AND ${quienes}${esp.sql}
+       AND NOT EXISTS (SELECT 1 FROM equipos_miembros em JOIN equipos_fijos ef ON ef.id = em.equipo_id WHERE em.user_id = u.id AND ef.activo = 1${para === 'trabajo' ? '' : ' AND ef.en_visitas = 1'})${fuera(excluirId).length ? ' AND tz.tecnico_id NOT IN (?)' : ''}`,
     [zonaId, ...esp.params, ...(fuera(excluirId).length ? [fuera(excluirId)] : [])])
   return r
 }
@@ -132,7 +133,7 @@ export async function candidatos({ zonaId, tipoTrabajoId = null, para = 'visita'
 // Todo lo que ocupa a esos técnicos en el rango, de una sola vez
 async function cargarOcupacion(cfg, tecnicos, desde, hasta) {
   const ids = tecnicos.map(t => t.tecnico_id)
-  const o = { cfg, zonas: await cargarZonas(), bloques: new Map(), cerrado: new Set(), puntual: new Set(), bucle: new Set(), bases: new Map() }
+  const o = { cfg, zonas: await cargarZonas(), bloques: new Map(), cerrado: new Set(), meli: null, bases: new Map() }
   tecnicos.forEach(t => { if (t.zona_base_id) o.bases.set(t.tecnico_id, lugar(o.zonas, { zonaId: t.zona_base_id })) })
   if (!ids.length) return o
   const [b] = await pool.query(
@@ -152,18 +153,33 @@ async function cargarOcupacion(cfg, tecnicos, desde, hasta) {
     `SELECT tecnico_id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, franja FROM disponibilidad_tecnicos
      WHERE tecnico_id IN (?) AND fecha BETWEEN ? AND ? AND (horas_disponibles <= 0 OR bloqueado_ml = 1)`, [ids, desde, hasta])
   d.forEach(x => o.cerrado.add(`${x.tecnico_id}|${x.fecha}|${x.franja}`))
+  o.meli = await cargarMeli(ids)
+  return o
+}
+
+/** Días de Mercado Libre: la rotación fija, los días extra y los que se movieron */
+export async function cargarMeli(ids) {
+  const o = { puntual: new Set(), bucle: new Set(), movidos: new Map(), llegan: new Map() }
+  o.esFijo = (tec, f) => { const [y, m, d] = f.split('-').map(Number); return o.bucle.has(`${tec}|${getSemanaCiclo(y, m - 1, d)}|${diaSemana(f)}`) }
+  if (!ids.length) return o
   const [m] = await pool.query(
     `SELECT tecnico_id, es_bucle, semana_del_mes AS sem, dia_semana AS dia, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha
      FROM schedule_mercadolibre WHERE activo = 1 AND tecnico_id IN (?)`, [ids])
   m.forEach(x => (x.es_bucle ? o.bucle.add(`${x.tecnico_id}|${x.sem}|${x.dia}`) : o.puntual.add(`${x.tecnico_id}|${x.fecha}`)))
+  const [mv] = await pool.query(`SELECT tecnico_id, DATE_FORMAT(fecha, '%Y-%m-%d') AS fecha, DATE_FORMAT(nueva_fecha, '%Y-%m-%d') AS nueva FROM meli_movidos WHERE tecnico_id IN (?)`, [ids])
+  for (const x of mv) {
+    if (!o.esFijo(x.tecnico_id, x.fecha)) continue       // ese ya no es su día: el cambio no corre
+    o.movidos.set(`${x.tecnico_id}|${x.fecha}`, x.nueva)
+    if (x.nueva) o.llegan.set(`${x.tecnico_id}|${x.nueva}`, x.fecha)
+  }
   return o
 }
-
-function vaAMeli(o, tec, fecha) {
-  if (o.puntual.has(`${tec}|${fecha}`)) return true
-  const [y, m, d] = fecha.split('-').map(Number)
-  return o.bucle.has(`${tec}|${getSemanaCiclo(y, m - 1, d)}|${diaSemana(fecha)}`)
+/** null si no va · { extra, fijo: el día de la rotación al que corresponde } */
+export function diaMeli(o, tec, f) {
+  const k = `${tec}|${f}`, extra = o.puntual.has(k), fijo = o.esFijo(tec, f) && !o.movidos.has(k) ? f : o.llegan.get(k) || null
+  return extra || fijo ? { extra, fijo } : null
 }
+const vaAMeli = (o, tec, fecha) => !!(o.meli && diaMeli(o.meli, tec, fecha))
 
 // Trabajos ya dados que quedarían encimados con esos días de Mercado Libre
 export async function choquesConMeli(tecnicoId, vaEseDia) {
@@ -392,16 +408,18 @@ export async function agendaEquipo({ desde, dias = 7, soloId = null }) {
   const cfg = await configAgenda(), hasta = sumarDias(desde, dias - 1)
   const [tecs] = await pool.query(
     `SELECT u.id AS tecnico_id, u.nombre, u.rol, u.zona_base_id, z.nombre AS zona_base FROM users u LEFT JOIN zonas z ON z.id = u.zona_base_id
-     WHERE u.activo = 1 AND u.rol IN ('tecnico', 'relevador')${soloId ? ' AND u.id = ?' : ''} ORDER BY u.nombre`, soloId ? [soloId] : [])
+     WHERE u.activo = 1 AND (u.rol IN ('tecnico', 'relevador') OR u.id IN (SELECT ab.tecnico_id FROM agenda_bloques ab WHERE ab.fecha BETWEEN ? AND ?))${soloId ? ' AND u.id = ?' : ''} ORDER BY u.nombre`, [desde, hasta, ...(soloId ? [soloId] : [])])
   const o = await cargarOcupacion(cfg, tecs, desde, hasta)
   const [items] = tecs.length ? await pool.query(
     `SELECT b.tecnico_id, DATE_FORMAT(b.fecha, '%Y-%m-%d') AS fecha, b.desde, b.hasta, b.tipo, b.ref_id, p.id AS propiedadId, p.nombre AS lugar, p.direccion, p.lat, p.lng, p.zona_id AS zonaId, z.nombre AS zona,
-            COALESCE(t.titulo, tt.nombre, 'Visita técnica') AS titulo, COALESCE(v.estado, t.estado) AS estado, COALESCE(tt.icono, ti.icono) AS icono, COALESCE(cf.nombre, u.nombre) AS cliente
+            COALESCE(t.titulo, tt.nombre, 'Visita técnica') AS titulo, COALESCE(v.estado, t.estado) AS estado, COALESCE(tt.icono, ti.icono) AS icono, COALESCE(cf.nombre, u.nombre) AS cliente,
+            ue.nombre AS encargado, COALESCE(v.tecnico_asignado_id, t.tecnico_id) AS encargado_id,
+            (SELECT GROUP_CONCAT(ua.nombre ORDER BY ua.nombre SEPARATOR ', ') FROM equipo_trabajo ea JOIN users ua ON ua.id = ea.user_id WHERE ea.tipo = b.tipo AND ea.ref_id = b.ref_id AND ea.acompana = 1) AS acompanan
      FROM agenda_bloques b
      LEFT JOIN visitas_tecnicas v ON b.tipo = 'visita' AND v.id = b.ref_id LEFT JOIN tipos_trabajo tt ON tt.id = v.tipo_trabajo_id
      LEFT JOIN trabajos_cliente t ON b.tipo = 'trabajo' AND t.id = b.ref_id LEFT JOIN tipos_trabajo ti ON ti.id = t.tipo_trabajo_id
      JOIN propiedades p ON p.id = COALESCE(v.propiedad_id, t.propiedad_id) JOIN clientes c ON c.id = p.cliente_id JOIN users u ON u.id = c.user_id
-     LEFT JOIN clientes_finales cf ON cf.id = p.cliente_final_id LEFT JOIN zonas z ON z.id = p.zona_id
+     LEFT JOIN clientes_finales cf ON cf.id = p.cliente_final_id LEFT JOIN zonas z ON z.id = p.zona_id LEFT JOIN users ue ON ue.id = COALESCE(v.tecnico_asignado_id, t.tecnico_id)
      WHERE b.tecnico_id IN (?) AND b.fecha BETWEEN ? AND ? ORDER BY b.fecha, b.desde`, [tecs.map(t => t.tecnico_id), desde, hasta]) : [[]]
   const fechas = Array.from({ length: dias }, (_, i) => sumarDias(desde, i))
   return {
@@ -416,6 +434,7 @@ export async function agendaEquipo({ desde, dias = 7, soloId = null }) {
           const a = suyos[i - 1], v = a ? minutosViaje(cfg, a.donde, x.donde, a.hasta) : 0
           viaje += v
           return { tipo: x.tipo, ref_id: x.ref_id, desde: aHora(x.desde), hasta: aHora(x.hasta), min: x.hasta - x.desde, titulo: x.titulo, cliente: x.cliente, lugar: x.lugar, direccion: x.direccion, zona: x.zona, estado: x.estado, icono: x.icono,
+            acompanan: x.acompanan, va_con: x.encargado_id && x.encargado_id !== t.tecnico_id ? x.encargado : null,
             viaje_min: v, encimado: !!a && a.hasta > x.desde, justo: !!a && a.hasta <= x.desde && hueco(cfg, a.hasta, x.desde) < v }
         })
         return [f, { min: jornada(cfg, suyos.map(x => ({ desde: x.desde, hasta: x.hasta, lugar: x.donde }))), viaje_min: viaje, meli: vaAMeli(o, t.tecnico_id, f),

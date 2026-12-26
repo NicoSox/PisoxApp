@@ -3,7 +3,8 @@ import { Router } from 'express'
 import pool from '../utils/db.js'
 import { requireAuth, requireRole } from '../middlewares/auth.js'
 import { estado, enlaceConexion, terminarConexion, desconectar } from '../utils/drive.js'
-import { vueltaArchivos } from '../utils/archivos.js'
+import { vueltaArchivos, ocupado } from '../utils/archivos.js'
+import { respaldar, estadoRespaldos } from '../utils/respaldo.js'
 
 const r = Router()
 const super_ = [requireAuth, requireRole('superadmin')]
@@ -11,10 +12,12 @@ const pagina = (ok, texto) => `<!DOCTYPE html><html lang="es"><meta name="viewpo
 
 r.get('/estado', super_, async (_req, res) => {
   const [[n]] = await pool.query(`SELECT COUNT(*) AS total, COALESCE(SUM(drive_id IS NOT NULL), 0) AS en_drive, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(carpeta = 'sin'), 0) AS sin FROM archivos WHERE perdido = 0`)
-  res.json({ ...(await estado()), total: Number(n.total), en_drive: Number(n.en_drive), bytes: Number(n.bytes), sin_clasificar: Number(n.sin) })
+  res.json({ ...(await estado()), total: Number(n.total), en_drive: Number(n.en_drive), bytes: Number(n.bytes), sin_clasificar: Number(n.sin), en_servidor: await ocupado(), respaldo: await estadoRespaldos() })
 })
 r.get('/conectar', super_, async (_req, res) => res.json({ url: await enlaceConexion() }))
 r.post('/subir', super_, async (_req, res) => { vueltaArchivos().catch(e => console.error('[archivos]', e.message)); res.json({ ok: true }) })
+// Copia de la base, ahora
+r.post('/respaldo', super_, async (_req, res) => res.json({ ok: true, ...(await respaldar()) }))
 r.delete('/', super_, async (_req, res) => { await desconectar(); res.json({ ok: true }) })
 // Acá vuelve Google después de aceptar (sin sesión: lo valida el "state")
 r.get('/callback', async (req, res) => {

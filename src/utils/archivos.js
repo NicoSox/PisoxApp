@@ -17,7 +17,8 @@ import pool from './db.js'
 import { conectado, subirADrive, moverEnDrive, bajarDeDrive, borrarDeDrive } from './drive.js'
 
 const DIR = path.resolve(process.env.UPLOAD_DIR || 'uploads')
-const DIAS_LOCAL = 15
+const DIAS_LOCAL = Number(process.env.DRIVE_DIAS_LOCAL || 7)
+const TOPE_LOCAL = Number(process.env.DRIVE_MAX_LOCAL_MB || 500) * 1024 * 1024   // entre copias y miniaturas, nunca más que esto
 const NOMBRE = /^[\w.-]{3,120}$/
 const TIPOS = { '.webp': 'image/webp', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.pdf': 'application/pdf', '.bmp': 'image/bmp', '.tiff': 'image/tiff', '.tif': 'image/tiff' }
 const mimeDe = (n) => TIPOS[path.extname(n).toLowerCase()] || 'application/octet-stream'
@@ -76,12 +77,16 @@ export async function ubicar(nombre, fecha) {
     if (t) { prop = t.propiedad_id; sub = [['trabajos', 'Trabajos'], [`t${t.id}`, `N° ${t.id} ${t.titulo || ''}`]] }
   }
   if (!prop) {
+    const [[g]] = await pool.query(`SELECT t.id, t.propiedad_id, t.titulo FROM gastos_trabajo g JOIN trabajos_cliente t ON t.id = g.trabajo_id WHERE g.foto_url LIKE ? LIMIT 1`, [como])
+    if (g) { prop = g.propiedad_id; sub = [['trabajos', 'Trabajos'], [`t${g.id}`, `N° ${g.id} ${g.titulo || ''}`], ['compras', 'Compras']] }
+  }
+  if (!prop) {
     const [[r]] = await pool.query(`SELECT r.id, v.propiedad_id, r.descripcion FROM relevamientos r JOIN visitas_tecnicas v ON v.id = r.visita_id WHERE r.fotos_drive LIKE ? LIMIT 1`, [dentro])
     if (r) { prop = r.propiedad_id; sub = [['relevamientos', 'Relevamientos'], [`r${r.id}`, `N° ${r.id} ${String(r.descripcion || '').slice(0, 40)}`]] }
   }
   if (!prop) {
-    const [[e]] = await pool.query(`SELECT propiedad_id FROM entidades WHERE foto_perfil_url LIKE ? LIMIT 1`, [como])
-    if (e) { prop = e.propiedad_id; sub = [['equipos', 'Equipos']] }
+    const [[e]] = await pool.query(`SELECT id, nombre, propiedad_id FROM entidades WHERE foto_perfil_url LIKE ? LIMIT 1`, [como])
+    if (e) { prop = e.propiedad_id; sub = [['equipos', 'Equipos'], [`e${e.id}`, e.nombre]] }
   }
   if (!prop) {
     const [[p]] = await pool.query(`SELECT id FROM propiedades WHERE foto_portada_url LIKE ? LIMIT 1`, [como])
@@ -169,10 +174,23 @@ async function sumarViejos() {
 export async function limpiarLocales(dias = DIAS_LOCAL) {
   if (!(await conectado())) return 0
   const [rows] = await pool.query(`SELECT nombre, bytes FROM archivos WHERE drive_id IS NOT NULL`)
+  const quedan = []
   let n = 0
   for (const r of rows) {
     const f = path.join(DIR, r.nombre), s = await fs.stat(f).catch(() => null)
-    if (s && s.size === Number(r.bytes) && Date.now() - Math.max(s.mtimeMs, s.atimeMs) > dias * 86400000) { await fs.unlink(f).catch(() => {}); n++ }
+    if (!s || s.size !== Number(r.bytes)) continue
+    quedan.push({ f, t: Math.max(s.mtimeMs, s.atimeMs), bytes: s.size })
+  }
+  // Las miniaturas se vuelven a armar solas si hacen falta
+  for (const x of await fs.readdir(MINI).catch(() => [])) {
+    const f = path.join(MINI, x), s = await fs.stat(f).catch(() => null)
+    if (s?.isFile()) quedan.push({ f, t: Math.max(s.mtimeMs, s.atimeMs), bytes: s.size })
+  }
+  // Se va lo que nadie miró en unos días y, si igual ocupa mucho, lo más viejo
+  let ocupa = quedan.reduce((a, x) => a + x.bytes, 0)
+  for (const x of quedan.sort((a, b) => a.t - b.t)) {
+    if (Date.now() - x.t <= dias * 86400000 && ocupa <= TOPE_LOCAL) break
+    await fs.unlink(x.f).catch(() => {}); ocupa -= x.bytes; n++
   }
   return n
 }
@@ -221,6 +239,13 @@ export async function miniatura(req, res, next) {
     }
     res.set({ 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Type': 'image/webp' }).sendFile(destino)
   } catch (e) { console.error('[miniatura]', nombre, e.message); if (!res.headersSent) next() }
+}
+
+// Cuánto ocupa hoy en el servidor
+export async function ocupado() {
+  let bytes = 0
+  for (const d of [DIR, MINI]) for (const x of await fs.readdir(d).catch(() => [])) { const s = await fs.stat(path.join(d, x)).catch(() => null); if (s?.isFile()) bytes += s.size }
+  return bytes
 }
 
 export async function borrarArchivo(nombre) {

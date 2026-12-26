@@ -1,7 +1,8 @@
 // src/controllers/scheduleMLController.js
 // Gestión de la rotación de técnicos en Mercado Libre
 import pool from '../utils/db.js'
-import { choquesConMeli } from '../utils/agenda.js'
+import { choquesConMeli, cargarMeli, diaMeli, esFecha, ahora, sumarDias } from '../utils/agenda.js'
+import { moverDia, volverDia, listarMovidos } from '../utils/meliMovidos.js'
 
 // GET /api/schedule-ml — lista todos los registros con info del técnico
 export async function listarSchedule(req, res) {
@@ -91,103 +92,39 @@ export function getSemanaCiclo(anio, mesIdx0, dia) {
   return ((semanaAbs % CICLO_SEMANAS) + CICLO_SEMANAS) % CICLO_SEMANAS + 1
 }
 
-// GET /api/schedule-ml/mes?año=2026&mes=6
-// Devuelve qué técnico va a ML cada día del mes
+// GET /api/schedule-ml/mes?anio=2026&mes=6 — quién va cada día del mes: rotación,
+// días extra y los que se movieron (la misma cuenta que usa la agenda)
 export async function getScheduleMes(req, res) {
-  const anio = parseInt(req.query.anio || new Date().getFullYear())
-  const mes  = parseInt(req.query.mes  || new Date().getMonth() + 1)
-
-  const [schedules] = await pool.execute(
-    `SELECT s.tecnico_id, u.nombre as tecnico_nombre,
-            s.semana_del_mes, s.dia_semana
-     FROM schedule_mercadolibre s
-     JOIN users u ON u.id = s.tecnico_id
-     WHERE s.activo = 1 AND s.es_bucle = 1`
-  )
-
-  // Asignaciones puntuales (un solo día, fuera del bucle) que caen en este mes
-  const [puntuales] = await pool.execute(
-    `SELECT s.tecnico_id, u.nombre as tecnico_nombre,
-            DATE_FORMAT(s.fecha, '%Y-%m-%d') AS fecha
-     FROM schedule_mercadolibre s
-     JOIN users u ON u.id = s.tecnico_id
-     WHERE s.activo = 1 AND s.es_bucle = 0
-       AND DATE_FORMAT(s.fecha, '%Y-%m') = ?`,
-    [`${anio}-${String(mes).padStart(2, '0')}`]
-  )
-
-  // Calcular qué días del mes corresponden a cada entrada
-  const diasML = []
-  const primerDia = new Date(anio, mes - 1, 1)
-  const ultimoDia = new Date(anio, mes, 0).getDate()
-
-  // Como la semana del ciclo es continua (no reinicia con el mes), un mismo
-  // día de la semana puede repetirse 5 veces en un mes de 29-31 días, y la
-  // 1ra y la 5ta ocurrencia caen en la misma semana del ciclo (28 días =
-  // exactamente 4 semanas). ESO NO ES UN DUPLICADO: son dos fechas reales y
-  // distintas en las que, legítimamente, le toca ir al técnico (la rotación
-  // es continua — por eso vuelve a tocarle 4 semanas después, aunque las
-  // dos caigan dentro del mismo mes calendario). Antes acá se descartaba la
-  // 2da ocurrencia como si fuera un duplicado de la 1ra, y esa era la causa
-  // de que, por ejemplo, el lunes quedara marcado pero el viernes de esa
-  // misma semana real no (cuando el mes cortaba a mitad de semana): el
-  // viernes "extra" del final del mes se tomaba como duplicado del viernes
-  // de semanas atrás y se tiraba.
-  //
-  // La clave única de la tabla (tecnico_id, semana_del_mes, dia_semana) ya
-  // impide que haya dos FILAS iguales en la base para la misma combinación,
-  // así que acá solo hace falta evitar contar la misma fila dos veces para
-  // la MISMA fecha exacta (no puede pasar en este loop porque cada día del
-  // mes se recorre una sola vez, pero se deja la protección por si en algún
-  // momento se cruzan otras fuentes de datos para la misma fecha).
-  const yaAsignado = new Set()
-
-  for (let dia = 1; dia <= ultimoDia; dia++) {
-    const fecha  = new Date(anio, mes - 1, dia)
-    const diaSem = fecha.getDay() // 0=dom, 1=lun... 6=sab
-    if (diaSem === 0 || diaSem === 6) continue // skip fines de semana
-
-    // Calcular semana del ciclo (continua, no reinicia con el mes)
-    const semanaMes = getSemanaCiclo(anio, mes - 1, dia)
-
-    const matches = schedules.filter(s =>
-      s.semana_del_mes === semanaMes &&
-      s.dia_semana === diaSem // 1=lun...5=vie en la DB, igual a JS 1=lun
-    )
-
-    matches.forEach(m => {
-      // Clave por FECHA exacta (no por semana+día), para no perder
-      // ocurrencias reales distintas que caen en la misma semana del ciclo.
-      const clave = `${m.tecnico_id}-${anio}-${mes}-${dia}`
-      if (yaAsignado.has(clave)) return
-      yaAsignado.add(clave)
-
-      diasML.push({
-        fecha:          `${anio}-${String(mes).padStart(2,'0')}-${String(dia).padStart(2,'0')}`,
-        tecnico_id:     m.tecnico_id,
-        tecnico_nombre: m.tecnico_nombre,
-        dia_semana:     diaSem,
-        semana_del_mes: semanaMes,
-      })
-    })
+  const hoy = ahora().fecha, anio = parseInt(req.query.anio, 10) || Number(hoy.slice(0, 4)), mes = Math.min(Math.max(parseInt(req.query.mes, 10) || Number(hoy.slice(5, 7)), 1), 12)
+  const [ts] = await pool.query(`SELECT DISTINCT u.id, u.nombre FROM schedule_mercadolibre s JOIN users u ON u.id = s.tecnico_id WHERE s.activo = 1`)
+  const o = await cargarMeli(ts.map(t => t.id)), res_ = []
+  for (let dia = 1; dia <= new Date(Date.UTC(anio, mes, 0)).getUTCDate(); dia++) {
+    const fecha = `${anio}-${String(mes).padStart(2, '0')}-${String(dia).padStart(2, '0')}`
+    for (const t of ts) {
+      const d = diaMeli(o, t.id, fecha)
+      if (d) res_.push({ fecha, tecnico_id: t.id, tecnico_nombre: t.nombre, dia_semana: new Date(Date.UTC(anio, mes - 1, dia)).getUTCDay(), semana_del_mes: d.fijo ? getSemanaCiclo(anio, mes - 1, dia) : null, ...(d.fijo ? {} : { es_puntual: true }), ...(d.fijo && d.fijo !== fecha ? { movido_de: d.fijo } : {}) })
+    }
   }
+  res.json(res_)
+}
 
-  // Agregar los días puntuales — no dependen del cálculo de semana, van
-  // directo por su fecha exacta
-  puntuales.forEach(p => {
-    const dia    = parseInt(p.fecha.split('-')[2], 10)
-    const diaSem = new Date(anio, mes - 1, dia).getDay()
-    diasML.push({
-      fecha:          p.fecha,
-      tecnico_id:     p.tecnico_id,
-      tecnico_nombre: p.tecnico_nombre,
-      dia_semana:     diaSem,
-      semana_del_mes: null,
-      es_puntual:     true,
-    })
-  })
-
-  res.json(diasML)
+// ── Mover un día fijo solo por esa vez (feriados, cambios de Meli) ──────────
+// GET /api/schedule-ml/movidos?desde=&hasta=
+export async function getMovidos(req, res) {
+  const hoy = ahora().fecha, desde = esFecha(req.query.desde) ? req.query.desde : sumarDias(hoy, -31), hasta = esFecha(req.query.hasta) ? req.query.hasta : sumarDias(hoy, 92)
+  res.json(await listarMovidos(desde, hasta))
+}
+// POST /api/schedule-ml/mover { fecha, nueva_fecha | null, tecnicos: [id], motivo? }
+export async function mover(req, res) {
+  const { fecha, nueva_fecha: nueva = null } = req.body, tecnicos = [...new Set([].concat(req.body.tecnicos || []).map(Number).filter(Boolean))].slice(0, 50)
+  if (!esFecha(fecha) || (nueva !== null && !esFecha(nueva))) return res.status(400).json({ error: 'Fecha inválida' })
+  if (!tecnicos.length) return res.status(400).json({ error: 'Elegí a quién le movés el día' })
+  res.json(await moverDia({ fecha, nueva, tecnicos, motivo: String(req.body.motivo || '').trim().slice(0, 120) || null, user: req.user }))
+}
+// POST /api/schedule-ml/volver { fecha, tecnico_id } — fecha: su día fijo
+export async function volver(req, res) {
+  if (!esFecha(req.body.fecha) || !Number(req.body.tecnico_id)) return res.status(400).json({ error: 'Faltan datos' })
+  res.json(await volverDia({ fecha: req.body.fecha, tecnico: Number(req.body.tecnico_id) }))
 }
 
 // ── El técnico consulta si está habilitado para Mercado Libre ──────────────

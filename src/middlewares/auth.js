@@ -1,5 +1,5 @@
 import pool from '../utils/db.js'
-import { verifyJwt } from '../utils/jwt.js'
+import { verifyJwt, selloClave } from '../utils/jwt.js'
 
 export async function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization || ''
@@ -18,7 +18,7 @@ export async function requireAuth(req, res, next) {
     }
 
     const [rows] = await pool.execute(
-      `SELECT id, nombre, email, usuario, telefono, debe_cambiar_clave, rol, activo, created_at, updated_at, last_login_at
+      `SELECT id, nombre, email, usuario, telefono, debe_cambiar_clave, rol, activo, created_at, updated_at, last_login_at, password_hash
        FROM users
        WHERE id = ? AND activo = 1`,
       [userId]
@@ -28,7 +28,13 @@ export async function requireAuth(req, res, next) {
       return res.status(401).json({ error: 'No autorizado' })
     }
 
-    req.user = rows[0]
+    // El hash no sale de acá. Las sesiones de versiones viejas no traen sello y vencen solas
+    const { password_hash, ...user } = rows[0]
+    if (payload.v && payload.v !== selloClave(password_hash)) {
+      return res.status(401).json({ error: 'Cambió la contraseña de esta cuenta. Volvé a entrar.' })
+    }
+
+    req.user = user
     req.tokenPayload = payload
     next()
   } catch {
@@ -48,4 +54,4 @@ export function requireRole(...allowedRoles) {
 
     next()
   }
-}
+}

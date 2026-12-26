@@ -55,8 +55,8 @@ export async function zonasActivas() {
 
 // ¿Llegamos a ese punto? Si el punto no cae en ninguna zona dibujada pero hay
 // zonas sin dibujar, no se puede asegurar: queda "sin_dibujar".
-export async function zonaDelPunto(p) {
-  const zonas = await zonasActivas()
+export async function zonaDelPunto(p, lista = null) {
+  const zonas = lista || await zonasActivas()
   // Un barrio marcado "no vamos" le gana a la ciudad que lo contiene
   const excluida = zonas.find(z => z.excluida && dentro(z.geo, p)) || null
   const buenas = zonas.filter(z => !z.excluida)

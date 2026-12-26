@@ -15,6 +15,8 @@
 // Para agregar un cambio nuevo: sumar un paso al final de PASOS.
 // ══════════════════════════════════════════════════════════════════════════
 
+import { aligerar } from './firmas.js'
+
 const TABLAS = 'ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci'
 
 function crearHelpers(db) {
@@ -739,6 +741,200 @@ Cualquier duda escribinos por acá. ¡Gracias por elegirnos!`, 'Mensaje de Whats
         ('aviso_baja_horas', '24', 'Con cuántas horas de anticipación avisa el técnico que no puede ir'),
         ('reasignar_solo', '1', 'Si avisa a tiempo, reasignar sin esperar a administración'),
         ('cambio_cliente_horas', '24', 'Hasta cuántas horas antes el cliente puede cambiar su turno')`)
+    },
+  },
+  {
+    id: '2026-12-vencimientos', descripcion: 'Avisos de atrasados y cuándo se hizo cada visita',
+    async correr(db, h) {
+      await h.agregarColumna('visitas_tecnicas', 'fecha_realizada', 'DATE NULL DEFAULT NULL')   // cuándo se hizo
+      await h.agregarColumna('visitas_tecnicas', 'cerrada_el', 'DATE NULL DEFAULT NULL')        // cuándo se cargó en la app
+      await db.query(`CREATE TABLE IF NOT EXISTS avisos_diarios (
+        user_id INT UNSIGNED NOT NULL, fecha DATE NOT NULL, clase VARCHAR(20) NOT NULL,
+        PRIMARY KEY (user_id, fecha, clase)
+      ) ${TABLAS}`)
+    },
+  },
+  {
+    id: '2026-12-vencimientos-datos', descripcion: 'Cuándo se cargaron las visitas ya realizadas', unaVez: true,
+    async correr(db) {
+      await db.query(`UPDATE visitas_tecnicas v JOIN (SELECT visita_id, MIN(created_at) AS c FROM relevamientos WHERE estado = 'enviado' GROUP BY visita_id) r ON r.visita_id = v.id
+        SET v.cerrada_el = DATE(DATE_SUB(r.c, INTERVAL 3 HOUR)), v.updated_at = v.updated_at WHERE v.estado = 'realizada' AND v.cerrada_el IS NULL`)
+    },
+  },
+  {
+    id: '2026-12-firmas-cuenta', descripcion: 'Firma y sello por cuenta, y firmas de cada documento',
+    async correr(db, h) {
+      const idUser = await h.tipoId('users')
+      await db.query(`CREATE TABLE IF NOT EXISTS firmas_cuenta (
+        user_id ${idUser} NOT NULL, tipo ENUM('firma','sello') NOT NULL, imagen MEDIUMTEXT NOT NULL, aclaracion VARCHAR(150) DEFAULT NULL, cargo VARCHAR(100) DEFAULT NULL,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, PRIMARY KEY (user_id, tipo)
+      ) ${TABLAS}`)
+      await h.agregarFk('firmas_cuenta', 'fk_fc_user', 'user_id', 'users', 'CASCADE')
+      // La imagen se guarda una sola vez aunque salga en muchos documentos
+      await db.query(`CREATE TABLE IF NOT EXISTS firmas_imagenes (hash CHAR(40) NOT NULL PRIMARY KEY, imagen MEDIUMTEXT NOT NULL) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS firmas_documento (
+        tipo ENUM('plano','presupuesto') NOT NULL, ref_id INT NOT NULL, user_id INT NOT NULL, nombre VARCHAR(150) DEFAULT NULL, cargo VARCHAR(100) DEFAULT NULL,
+        firma CHAR(40) DEFAULT NULL, sello CHAR(40) DEFAULT NULL, firmado_el DATETIME NOT NULL, PRIMARY KEY (tipo, ref_id)
+      ) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS conformidades (
+        trabajo_id INT NOT NULL PRIMARY KEY, tecnico_id INT DEFAULT NULL, tecnico_nombre VARCHAR(150) DEFAULT NULL, tecnico_firma MEDIUMTEXT DEFAULT NULL,
+        cliente_nombre VARCHAR(120) DEFAULT NULL, cliente_documento VARCHAR(30) DEFAULT NULL, cliente_firma MEDIUMTEXT DEFAULT NULL,
+        observaciones VARCHAR(500) DEFAULT NULL, sin_firma_motivo VARCHAR(200) DEFAULT NULL, firmado_el DATETIME NOT NULL
+      ) ${TABLAS}`)
+    },
+  },
+  {
+    id: '2026-12-firmas-cuenta-datos', descripcion: 'La firma y el sello ya cargados pasan a la cuenta de quien los cargó', unaVez: true,
+    async correr(db) {
+      const [l] = await db.query(`SELECT f.* FROM firma_sello f JOIN users u ON u.id = f.actualizado_por`)
+      for (const f of l) {
+        const imagen = await aligerar(f.imagen).catch(() => f.imagen)
+        await db.query(`INSERT IGNORE INTO firmas_cuenta (user_id, tipo, imagen, aclaracion, cargo) VALUES (?, ?, ?, ?, ?)`, [f.actualizado_por, f.tipo, imagen, f.aclaracion, f.cargo])
+        if (imagen !== f.imagen) await db.query(`UPDATE firma_sello SET imagen = ?, updated_at = updated_at WHERE tipo = ?`, [imagen, f.tipo])
+      }
+    },
+  },
+  {
+    id: '2026-12-pedir-firma', descripcion: 'Recordarle al cliente que falta su firma',
+    async correr(db, h) {
+      await h.agregarColumna('conformidades', 'firma_avisos', 'SMALLINT UNSIGNED NOT NULL DEFAULT 0')
+      await h.agregarColumna('conformidades', 'firma_avisada', 'DATETIME DEFAULT NULL')
+    },
+  },
+  {
+    id: '2026-12-cobros', descripcion: 'Cobros: seña, pagos y saldo de cada trabajo',
+    async correr(db, h) {
+      const idTrab = await h.tipoId('trabajos_cliente')
+      await db.query(`CREATE TABLE IF NOT EXISTS pagos (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, trabajo_id ${idTrab} NOT NULL, monto DECIMAL(14,2) NOT NULL, tipo ENUM('sena','pago') NOT NULL DEFAULT 'pago', medio VARCHAR(20) NOT NULL,
+        nota VARCHAR(300) DEFAULT NULL, fecha DATE NOT NULL, registrado_por INT DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        anulado_el DATETIME DEFAULT NULL, anulado_por INT DEFAULT NULL, anulado_motivo VARCHAR(200) DEFAULT NULL, KEY idx_pagos_trabajo (trabajo_id), KEY idx_pagos_fecha (fecha)
+      ) ${TABLAS}`)
+      await h.agregarFk('pagos', 'fk_pagos_trabajo', 'trabajo_id', 'trabajos_cliente', 'RESTRICT')
+      await h.agregarColumna('trabajos_cliente', 'precio', 'DECIMAL(14,2) DEFAULT NULL')
+      await h.agregarColumna('trabajos_cliente', 'cobro_cerrado', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES ('tecnico_cobra', '0', 'El técnico puede anotar los pagos de sus trabajos')`)
+    },
+  },
+  {
+    // De lo terminado antes no hay pagos anotados: si no, todos figurarían debiendo
+    id: '2026-12-cobros-anteriores', descripcion: 'Los trabajos ya terminados arrancan con la cuenta cerrada', unaVez: true,
+    async correr(db) { await db.query(`UPDATE trabajos_cliente SET cobro_cerrado = 1, updated_at = updated_at WHERE estado = 'completado'`) },
+  },
+  {
+    id: '2026-12-mantenimientos', descripcion: 'Mantenimiento periódico con aviso al cliente',
+    async correr(db, h) {
+      const idProp = await h.tipoId('propiedades')
+      await h.agregarColumna('subtipos_trabajo', 'mantenimiento_meses', 'SMALLINT UNSIGNED DEFAULT NULL', 'garantia_meses')
+      await db.query(`CREATE TABLE IF NOT EXISTS mantenimientos (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, clave VARCHAR(80) NOT NULL UNIQUE, trabajo_id INT DEFAULT NULL, propiedad_id ${idProp} NOT NULL, habitacion_id INT DEFAULT NULL, entidad_id INT DEFAULT NULL,
+        tipo_trabajo_id INT DEFAULT NULL, subtipo_trabajo_id INT DEFAULT NULL, cada_meses SMALLINT UNSIGNED NOT NULL, ultimo DATE NOT NULL, proximo DATE NOT NULL,
+        estado ENUM('activo','agendado','parado') NOT NULL DEFAULT 'activo', avisar_solo TINYINT(1) NOT NULL DEFAULT 1, avisado_el DATE DEFAULT NULL, avisos TINYINT UNSIGNED NOT NULL DEFAULT 0,
+        visita_id INT DEFAULT NULL, turno_trabajo_id INT DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_mant_prox (estado, proximo), KEY idx_mant_trabajo (trabajo_id)
+      ) ${TABLAS}`)
+      await h.agregarFk('mantenimientos', 'fk_mant_prop', 'propiedad_id', 'propiedades', 'CASCADE')
+    },
+  },
+  {
+    id: '2026-12-mantenimientos-inicial', descripcion: 'Limpiezas y service: sugerir repetir cada 6 meses', unaVez: true,
+    async correr(db) { await db.query(`UPDATE subtipos_trabajo SET mantenimiento_meses = 6 WHERE mantenimiento_meses IS NULL AND (nombre LIKE '%limpieza%' OR nombre LIKE '%service%' OR nombre LIKE '%mantenimiento%')`) },
+  },
+  {
+    id: '2026-12-meli-movidos', descripcion: 'Mercado Libre: mover un día fijo por única vez',
+    async correr(db, h) {
+      const idUser = await h.tipoId('users')
+      await db.query(`CREATE TABLE IF NOT EXISTS meli_movidos (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, tecnico_id ${idUser} NOT NULL, fecha DATE NOT NULL, nueva_fecha DATE DEFAULT NULL, motivo VARCHAR(120) DEFAULT NULL,
+        creado_por INT DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_meli_movido (tecnico_id, fecha), KEY idx_meli_nueva (nueva_fecha)
+      ) ${TABLAS}`)
+      await h.agregarFk('meli_movidos', 'fk_mm_tec', 'tecnico_id', 'users', 'CASCADE')
+    },
+  },
+  {
+    id: '2026-12-equipos', descripcion: 'Quiénes van a cada trabajo, equipos fijos, compras y pagos al equipo',
+    async correr(db, h) {
+      const [idUser, idTc] = await Promise.all([h.tipoId('users'), h.tipoId('trabajos_cliente')])
+      await h.agregarColumna('visitas_tecnicas', 'equipo_manual', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await h.agregarColumna('trabajos_cliente', 'equipo_manual', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await h.agregarColumna('trabajos_cliente', 'reparto_base', 'DECIMAL(14,2) DEFAULT NULL')
+      await h.agregarColumna('trabajos_cliente', 'reparto_manual', 'TINYINT(1) NOT NULL DEFAULT 0')
+      await h.agregarColumna('trabajos_cliente', 'reparto_de', `${idUser} DEFAULT NULL`)
+      await db.query(`CREATE TABLE IF NOT EXISTS equipo_trabajo (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, tipo ENUM('visita','trabajo') NOT NULL, ref_id INT UNSIGNED NOT NULL, user_id ${idUser} NOT NULL,
+        acompana TINYINT(1) NOT NULL DEFAULT 1, porcentaje DECIMAL(5,2) DEFAULT NULL, avisado VARCHAR(20) DEFAULT NULL, agregado_por INT DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_equipo (tipo, ref_id, user_id), KEY idx_equipo_user (user_id)
+      ) ${TABLAS}`)
+      await h.agregarFk('equipo_trabajo', 'fk_et_user', 'user_id', 'users', 'CASCADE')
+      await db.query(`CREATE TABLE IF NOT EXISTS equipos_fijos (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, nombre VARCHAR(80) NOT NULL, encargado_id ${idUser} NOT NULL, porcentaje DECIMAL(5,2) DEFAULT NULL,
+        en_visitas TINYINT(1) NOT NULL DEFAULT 1, activo TINYINT(1) NOT NULL DEFAULT 1, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_ef_encargado (encargado_id)
+      ) ${TABLAS}`)
+      await h.agregarFk('equipos_fijos', 'fk_ef_encargado', 'encargado_id', 'users', 'CASCADE')
+      await db.query(`CREATE TABLE IF NOT EXISTS equipos_miembros (
+        equipo_id INT UNSIGNED NOT NULL, user_id ${idUser} NOT NULL, porcentaje DECIMAL(5,2) DEFAULT NULL, PRIMARY KEY (equipo_id, user_id), KEY idx_em_user (user_id)
+      ) ${TABLAS}`)
+      await h.agregarFk('equipos_miembros', 'fk_em_equipo', 'equipo_id', 'equipos_fijos', 'CASCADE')
+      await h.agregarFk('equipos_miembros', 'fk_em_user', 'user_id', 'users', 'CASCADE')
+      await db.query(`CREATE TABLE IF NOT EXISTS gastos_trabajo (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, trabajo_id ${idTc} NOT NULL, user_id ${idUser} NOT NULL, detalle VARCHAR(200) NOT NULL, monto DECIMAL(14,2) NOT NULL, fecha DATE NOT NULL,
+        pago ENUM('propio','empresa','cliente') NOT NULL, foto_url VARCHAR(500) DEFAULT NULL, cargado_por INT DEFAULT NULL, anulado_el DATETIME DEFAULT NULL, anulado_por INT DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_gt_trabajo (trabajo_id), KEY idx_gt_user (user_id)
+      ) ${TABLAS}`)
+      await h.agregarFk('gastos_trabajo', 'fk_gt_trabajo', 'trabajo_id', 'trabajos_cliente', 'CASCADE')
+      await db.query(`CREATE TABLE IF NOT EXISTS pagos_equipo (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, trabajo_id ${idTc} NOT NULL, user_id ${idUser} NOT NULL, concepto ENUM('parte','compra') NOT NULL DEFAULT 'parte', gasto_id INT UNSIGNED DEFAULT NULL,
+        monto DECIMAL(14,2) NOT NULL, medio VARCHAR(20) NOT NULL, fecha DATE NOT NULL, nota VARCHAR(300) DEFAULT NULL, lote VARCHAR(40) NOT NULL, registrado_por INT DEFAULT NULL,
+        anulado_el DATETIME DEFAULT NULL, anulado_por INT DEFAULT NULL, anulado_motivo VARCHAR(200) DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        KEY idx_pe_trabajo (trabajo_id), KEY idx_pe_user (user_id, fecha), KEY idx_pe_lote (lote), KEY idx_pe_gasto (gasto_id)
+      ) ${TABLAS}`)
+      await h.agregarFk('pagos_equipo', 'fk_pe_trabajo', 'trabajo_id', 'trabajos_cliente', 'CASCADE')
+      for (const [c, v, d] of [['reparto_jefe_id', '', 'Quién es el jefe para el reparto'], ['reparto_jefe_pct', '60', 'Porcentaje del jefe'], ['reparto_jefe_siempre', '0', 'El jefe cobra su parte aunque no vaya'],
+        ['reparto_iva', '1', 'Descontar el IVA antes de repartir'], ['encargado_elige', '0', 'El encargado puede decir con quién va']]) await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES (?, ?, ?)`, [c, v, d])
+      // Se lleva la cuenta desde que se estrena: lo de antes ya lo arreglaron entre ustedes
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES ('reparto_desde', DATE_FORMAT(DATE_SUB(UTC_TIMESTAMP(), INTERVAL 3 HOUR), '%Y-%m-%d'), 'Desde cuándo se lleva la cuenta del reparto')`)
+    },
+  },
+  {
+    id: '2026-12-sueldos', descripcion: 'Sueldos: cómo cobra cada persona del equipo',
+    async correr(db, h) {
+      const idUser = await h.tipoId('users')
+      await db.query(`CREATE TABLE IF NOT EXISTS formas_cobro (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, user_id ${idUser} NOT NULL, desde DATE NOT NULL, forma ENUM('reparto','sueldo') NOT NULL, monto DECIMAL(14,2) DEFAULT NULL,
+        cada ENUM('mes','quincena','semana') DEFAULT NULL, con_parte TINYINT(1) NOT NULL DEFAULT 0, nota VARCHAR(200) DEFAULT NULL, creado_por INT DEFAULT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uq_forma (user_id, desde)
+      ) ${TABLAS}`)
+      await h.agregarFk('formas_cobro', 'fk_formascobro_user', 'user_id', 'users', 'CASCADE')
+      await db.query(`CREATE TABLE IF NOT EXISTS sueldos_ajustes (
+        user_id ${idUser} NOT NULL, periodo VARCHAR(12) NOT NULL, monto DECIMAL(14,2) NOT NULL, nota VARCHAR(200) DEFAULT NULL, creado_por INT DEFAULT NULL, PRIMARY KEY (user_id, periodo)
+      ) ${TABLAS}`)
+      await h.agregarFk('sueldos_ajustes', 'fk_sueldosajustes_user', 'user_id', 'users', 'CASCADE')
+      // Un sueldo se paga sin que haya un trabajo atrás
+      await h.permitirNulo('pagos_equipo', 'trabajo_id')
+      await h.asegurarEnum('pagos_equipo', 'concepto', ['parte', 'compra', 'sueldo'])
+      await h.agregarColumna('pagos_equipo', 'periodo', 'VARCHAR(12) DEFAULT NULL', 'gasto_id')
+      for (const [c, v, d] of [['reparto_activo', '1', 'Repartir cada trabajo entre los que van'], ['admin_paga_equipo', '0', 'Administración puede anotar pagos al equipo']]) await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES (?, ?, ?)`, [c, v, d])
+    },
+  },
+  {
+    id: '2026-12-auditoria', descripcion: 'Registro de cambios del equipo',
+    async correr(db) {
+      await db.query(`CREATE TABLE IF NOT EXISTS auditoria (
+        id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, user_id INT UNSIGNED NOT NULL, nombre VARCHAR(150) NOT NULL, rol VARCHAR(20) NOT NULL, modulo VARCHAR(20) NOT NULL, accion VARCHAR(130) NOT NULL,
+        objeto VARCHAR(260) DEFAULT NULL, ref_tipo VARCHAR(20) DEFAULT NULL, ref_id INT UNSIGNED DEFAULT NULL, cambios MEDIUMTEXT DEFAULT NULL, importante TINYINT(1) NOT NULL DEFAULT 0, creado DATETIME NOT NULL,
+        KEY idx_au_user (user_id, id), KEY idx_au_ref (ref_tipo, ref_id), KEY idx_au_creado (creado), KEY idx_au_rol (rol, id)
+      ) ${TABLAS}`)
+      await db.query(`INSERT IGNORE INTO configuracion (clave, valor, descripcion) VALUES ('avisar_cambios', '1', 'Avisarle al admin general los cambios importantes')`)
+    },
+  },
+  {
+    id: '2026-12-respaldos', descripcion: 'Copias de seguridad y pedidos que no se cargan dos veces',
+    async correr(db) {
+      await db.query(`CREATE TABLE IF NOT EXISTS respaldos (
+        id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, fecha DATE NOT NULL, bytes INT UNSIGNED NOT NULL DEFAULT 0, filas INT UNSIGNED NOT NULL DEFAULT 0, drive_id VARCHAR(120) DEFAULT NULL, error VARCHAR(250) DEFAULT NULL, creado DATETIME NOT NULL
+      ) ${TABLAS}`)
+      await db.query(`CREATE TABLE IF NOT EXISTS pedidos_unicos (
+        clave VARCHAR(64) NOT NULL, user_id INT NOT NULL, estado SMALLINT UNSIGNED DEFAULT NULL, respuesta MEDIUMTEXT DEFAULT NULL, creado DATETIME NOT NULL, PRIMARY KEY (clave, user_id), KEY idx_pu_creado (creado)
+      ) ${TABLAS}`)
     },
   },
 ]

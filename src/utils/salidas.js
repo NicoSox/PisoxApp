@@ -35,7 +35,7 @@ async function delDia(fecha, tecnicoId = null) {
      LEFT JOIN visitas_tecnicas v ON b.tipo = 'visita' AND v.id = b.ref_id LEFT JOIN tipos_trabajo tt ON tt.id = v.tipo_trabajo_id
      LEFT JOIN trabajos_cliente t ON b.tipo = 'trabajo' AND t.id = b.ref_id
      JOIN propiedades p ON p.id = COALESCE(v.propiedad_id, t.propiedad_id) JOIN clientes c ON c.id = p.cliente_id
-     WHERE b.fecha = ? AND u.activo = 1${tecnicoId ? ' AND b.tecnico_id = ?' : ''}
+     WHERE b.fecha = ? AND b.tecnico_id = COALESCE(v.tecnico_asignado_id, t.tecnico_id) AND u.activo = 1${tecnicoId ? ' AND b.tecnico_id = ?' : ''}
      GROUP BY b.tecnico_id, b.tipo, b.ref_id ORDER BY b.tecnico_id, desde`, tecnicoId ? [fecha, tecnicoId] : [fecha])
   const porTec = new Map()
   for (const r of rows) { if (!porTec.has(r.tecnico_id)) porTec.set(r.tecnico_id, []); porTec.get(r.tecnico_id).push(r) }

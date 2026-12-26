@@ -5,7 +5,7 @@ import {
   getTurnosDisponibles, getAgenda, getAgendaEquipo, crearTurno, updateEstadoTurno,
   getNotificaciones, marcarLeida, marcarTodasLeidas, probarAviso,
 } from '../controllers/turnosController.js'
-import { getCalendario, crearNota, editarNota, borrarNota } from '../controllers/calendarioController.js'
+import { getCalendario, getVencimientos, crearNota, editarNota, borrarNota } from '../controllers/calendarioController.js'
 
 const r = Router()
 const staff = requireRole('admin','superadmin','tecnico')
@@ -16,6 +16,7 @@ r.get  ('/equipo',               requireAuth, getAgendaEquipo)
 // Calendario único (Meli + visitas + trabajos + licencias) y notas propias
 const equipo = requireRole('admin','superadmin','tecnico','relevador')
 r.get   ('/calendario',          requireAuth, equipo, getCalendario)
+r.get   ('/vencimientos',        requireAuth, equipo, getVencimientos)
 r.post  ('/notas',               requireAuth, equipo, crearNota)
 r.put   ('/notas/:id',           requireAuth, equipo, editarNota)
 r.delete('/notas/:id',           requireAuth, equipo, borrarNota)

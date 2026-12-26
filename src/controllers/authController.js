@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 import pool from '../utils/db.js'
-import { signJwt } from '../utils/jwt.js'
+import { signJwt, selloClave } from '../utils/jwt.js'
 
 const PASSWORD_REGEX = /^(?=.*[A-Za-z])(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}$/
 
@@ -173,7 +173,7 @@ export async function login(req, res) {
 
   await pool.execute('UPDATE users SET last_login_at = NOW() WHERE id = ?', [user.id])
 
-  const token = signJwt({ userId: user.id, email: user.email, rol: user.rol })
+  const token = signJwt({ userId: user.id, email: user.email, rol: user.rol, ...(req.body.s ? { v: selloClave(user.password_hash) } : {}) })
   res.json({
     token,
     user: buildUserResponse(user),
@@ -198,10 +198,15 @@ export async function cambiarClave(req, res) {
   const [[u]] = await pool.execute('SELECT password_hash FROM users WHERE id = ?', [req.user.id])
   if (!(await bcrypt.compare(String(req.body.actual || ''), u.password_hash))) return res.status(400).json({ error: 'La contraseña actual no es esa' })
   if (await bcrypt.compare(nueva, u.password_hash)) return res.status(400).json({ error: 'Elegí una contraseña distinta a la que tenías' })
-  await pool.execute('UPDATE users SET password_hash = ?, debe_cambiar_clave = 0 WHERE id = ?', [await bcrypt.hash(nueva, 10), req.user.id])
-  res.json({ ok: true, user: buildUserResponse({ ...req.user, debe_cambiar_clave: 0 }) })
+  const hash = await bcrypt.hash(nueva, 10)
+  await pool.execute('UPDATE users SET password_hash = ?, debe_cambiar_clave = 0 WHERE id = ?', [hash, req.user.id])
+  // Si había otro teléfono recibiendo sus avisos, deja de recibirlos: la app de este se anota de nuevo
+  await pool.execute('UPDATE users SET expo_push_token = NULL WHERE id = ?', [req.user.id])
+  // Este teléfono sigue adentro; los demás tienen que volver a entrar
+  const token = req.tokenPayload.v ? signJwt({ userId: req.user.id, email: req.user.email, rol: req.user.rol, v: selloClave(hash) }) : undefined
+  res.json({ ok: true, token, user: buildUserResponse({ ...req.user, debe_cambiar_clave: 0 }) })
 }
 
 export async function me(req, res) {
   res.json({ user: buildUserResponse(req.user) })
-}
+}

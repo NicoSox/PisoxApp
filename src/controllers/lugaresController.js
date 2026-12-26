@@ -2,6 +2,10 @@
 // Vistas armadas para la app del cliente: el resumen de todos sus lugares
 // (inicio) y el panorama de un lugar (habitaciones, categorías, planos,
 // trabajos en curso). Todo lo calcula el servidor para que la app solo muestre.
+import { SQL_ACOMPANAN } from '../utils/equipo.js'
+import { SQL_MANT, queEs } from '../utils/mantenimiento.js'
+import { porFirmar } from '../utils/conformidad.js'
+import { SQL_CUENTA, armarCuenta, COBRABLE } from '../utils/cobros.js'
 import pool from '../utils/db.js'
 import { propiedadAccesible, prepararTrabajo } from '../utils/garantia.js'
 
@@ -59,7 +63,7 @@ export async function resumenCliente(req, res) {
     `SELECT v.id, v.propiedad_id, v.fecha_solicitada, v.franja, v.hora, v.fecha_confirmada,
             v.franja_confirmada, v.estado, v.motivo, v.tecnico_asignado_id,
             p.nombre AS propiedad_nombre, h.nombre AS habitacion_nombre,
-            tt.nombre AS tipo_trabajo, tt.icono, t.nombre AS tecnico_nombre
+            tt.nombre AS tipo_trabajo, tt.icono, t.nombre AS tecnico_nombre, ${SQL_ACOMPANAN('visita', 'v.id')} AS acompanan
      FROM visitas_tecnicas v
      JOIN propiedades p ON p.id = v.propiedad_id
      LEFT JOIN habitaciones h ON h.id = v.habitacion_id
@@ -82,7 +86,17 @@ export async function resumenCliente(req, res) {
     .filter(t => ['presupuestado', 'aprobado', 'reprogramar'].includes(t.estado) || t.garantia_estado === 'por_vencer')
     .slice(0, 10)
 
+  // Mantenimientos que ya tocan y lo que falta pagar
+  const hoy = hoyAR()
+  const [mant] = await pool.query(`${SQL_MANT} WHERE p.cliente_id = ? AND p.activo = 1 AND m.estado = 'activo' AND m.proximo <= DATE_ADD(?, INTERVAL 15 DAY) ORDER BY m.proximo LIMIT 6`, [cli.id, hoy])
+  const [cuentas] = await pool.query(`${SQL_CUENTA} WHERE t.cliente_id = ? AND t.cobro_cerrado = 0 AND t.estado IN (?)`, [cli.id, COBRABLE])
+  const porPagar = cuentas.map(armarCuenta).filter(t => t.falta_sena > 0 || (t.estado === 'completado' && t.saldo > 0))
+    .map(t => ({ id: t.id, titulo: t.titulo, lugar: t.lugar, estado: t.estado, total: t.total, saldo: t.saldo, falta_sena: t.falta_sena }))
+
   res.json({
+    mantenimientos: mant.map(m => ({ id: m.id, que: queEs(m), icono: m.icono, lugar: m.lugar, propiedad_id: m.propiedad_id, habitacion_id: m.habitacion_id, tipo_trabajo_id: m.tipo_trabajo_id, proximo: m.proximo, ultimo: m.ultimo, cada_meses: m.cada_meses })),
+    por_pagar: porPagar,
+    por_firmar: await porFirmar(req.user.id),
     profesional: !!cli.profesional,
     lugares,
     totales: {
@@ -155,7 +169,7 @@ export async function panoramaLugar(req, res) {
     `SELECT v.id, v.fecha_solicitada, v.franja, v.hora, v.fecha_confirmada, v.franja_confirmada,
             v.estado, v.motivo, v.notas_cliente, v.tecnico_asignado_id,
             h.nombre AS habitacion_nombre, tt.nombre AS tipo_trabajo, tt.icono,
-            t.nombre AS tecnico_nombre
+            t.nombre AS tecnico_nombre, ${SQL_ACOMPANAN('visita', 'v.id')} AS acompanan
      FROM visitas_tecnicas v
      LEFT JOIN habitaciones h ON h.id = v.habitacion_id
      LEFT JOIN tipos_trabajo tt ON tt.id = v.tipo_trabajo_id
